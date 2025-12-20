@@ -1,0 +1,463 @@
+import os
+import pandas as pd
+from google.ads.googleads.client import GoogleAdsClient
+from google.ads.googleads.errors import GoogleAdsException
+from datetime import datetime, timedelta
+
+# =====================================================
+# CONFIGURATION
+# =====================================================
+ADS_ACCOUNT_ID = "6085841321"  # override when looping all clients
+ADS_CONFIG_FILE = "/Users/suryeshpandey/Downloads/secret/config/google-ads.yaml"
+OUTPUT_DIR = "/Users/suryeshpandey/Downloads/all_clients_data_google_analytics/clients/google_ads_data"
+DAYS_BACK = 30
+
+# =====================================================
+# AUTHENTICATION
+# =====================================================
+print("🔐 Authenticating with Google Ads...")
+ads_client = GoogleAdsClient.load_from_storage(ADS_CONFIG_FILE)
+
+end_date = datetime.now()
+start_date = end_date - timedelta(days=DAYS_BACK)
+start_str = start_date.strftime("%Y-%m-%d")
+end_str = end_date.strftime("%Y-%m-%d")
+
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+
+# =====================================================
+# GENERIC FETCHER
+# =====================================================
+def fetch_gaql(query: str, label: str):
+    ga_service = ads_client.get_service("GoogleAdsService")
+    rows = []
+    try:
+        print(f"\n📡 Fetching {label}...")
+        stream = ga_service.search_stream(customer_id=ADS_ACCOUNT_ID, query=query)
+        for batch in stream:
+            for row in batch.results:
+                rows.append(row)
+        print(f"✅ {label}: {len(rows)} rows")
+    except GoogleAdsException as ex:
+        print(f"❌ API Error ({label}): {ex}")
+    return rows
+
+
+def rows_to_df(rows, extract_fn):
+    dicts = [extract_fn(r) for r in rows]
+    return pd.DataFrame(dicts)
+
+
+# =====================================================
+# 1️⃣ CAMPAIGN PERFORMANCE (BY DATE × DEVICE)
+# → For: campaign overview, ROAS, CTR, CVR, CPA, device splits
+# =====================================================
+gaql_campaign = f"""
+SELECT
+  segments.date,
+  campaign.id,
+  campaign.name,
+  segments.device,
+  metrics.impressions,
+  metrics.clicks,
+  metrics.ctr,
+  metrics.average_cpc,
+  metrics.cost_micros,
+  metrics.conversions,
+  metrics.conversions_value,
+  metrics.all_conversions,
+  metrics.all_conversions_value
+FROM campaign
+WHERE segments.date BETWEEN '{start_str}' AND '{end_str}'
+ORDER BY segments.date DESC
+"""
+
+rows = fetch_gaql(gaql_campaign, "Campaign Performance")
+df_campaign = rows_to_df(rows, lambda r: {
+    "date": r.segments.date,
+    "campaign_id": r.campaign.id,
+    "campaign_name": r.campaign.name,
+    "device": r.segments.device.name,
+    "impressions": r.metrics.impressions,
+    "clicks": r.metrics.clicks,
+    "ctr": float(r.metrics.ctr or 0),
+    "avg_cpc": float(r.metrics.average_cpc or 0) / 1_000_000,
+    "cost": float(r.metrics.cost_micros or 0) / 1_000_000,
+    "conversions": float(r.metrics.conversions or 0),
+    "conversion_value": float(r.metrics.conversions_value or 0),
+    "all_conversions": float(r.metrics.all_conversions or 0),
+    "all_conversion_value": float(r.metrics.all_conversions_value or 0),
+})
+
+
+# =====================================================
+# 2️⃣ PRODUCT PERFORMANCE (SHOPPING)
+# → For: product-level analysis, top/bottom products, ROAS by product
+# =====================================================
+gaql_product = f"""
+SELECT
+  segments.date,
+  segments.product_title,
+  segments.product_item_id,
+  segments.product_type_l1,
+  campaign.id,
+  campaign.name,
+  metrics.impressions,
+  metrics.clicks,
+  metrics.ctr,
+  metrics.cost_micros,
+  metrics.conversions,
+  metrics.conversions_value
+FROM shopping_performance_view
+WHERE segments.date BETWEEN '{start_str}' AND '{end_str}'
+ORDER BY segments.date DESC
+"""
+rows = fetch_gaql(gaql_product, "Product Performance")
+df_product = rows_to_df(rows, lambda r: {
+    "date": r.segments.date,
+    "campaign_id": r.campaign.id,
+    "campaign_name": r.campaign.name,
+    "product_id": getattr(r.segments, "product_item_id", None),
+    "product_title": getattr(r.segments, "product_title", None),
+    "product_type": getattr(r.segments, "product_type_l1", None),
+    "impressions": r.metrics.impressions,
+    "clicks": r.metrics.clicks,
+    "ctr": float(r.metrics.ctr or 0),
+    "cost": float(r.metrics.cost_micros or 0) / 1_000_000,
+    "conversions": float(r.metrics.conversions or 0),
+    "conversion_value": float(r.metrics.conversions_value or 0),
+})
+
+
+# =====================================================
+# 3️⃣ AUCTION INSIGHTS (CAMPAIGN-LEVEL)
+# → For: impression share, lost IS (budget/rank), top & abs top IS
+# =====================================================
+gaql_auction = f"""
+SELECT
+  segments.date,
+  campaign.id,
+  campaign.name,
+  metrics.search_impression_share,
+  metrics.search_budget_lost_impression_share,
+  metrics.search_rank_lost_impression_share,
+  metrics.search_top_impression_share,
+  metrics.search_absolute_top_impression_share
+FROM campaign
+WHERE segments.date BETWEEN '{start_str}' AND '{end_str}'
+ORDER BY segments.date DESC
+"""
+rows = fetch_gaql(gaql_auction, "Auction Insights")
+df_auction = rows_to_df(rows, lambda r: {
+    "date": r.segments.date,
+    "campaign_id": r.campaign.id,
+    "campaign_name": r.campaign.name,
+    "impression_share": float(r.metrics.search_impression_share or 0),
+    "lost_is_budget": float(r.metrics.search_budget_lost_impression_share or 0),
+    "lost_is_rank": float(r.metrics.search_rank_lost_impression_share or 0),
+    "top_is": float(r.metrics.search_top_impression_share or 0),
+    "abs_top_is": float(r.metrics.search_absolute_top_impression_share or 0),
+})
+
+
+# =====================================================
+# 4️⃣ KEYWORD PERFORMANCE
+# → For: keyword waste, growth opps, CPA/ROAS by keyword
+# =====================================================
+gaql_keyword = f"""
+SELECT
+  segments.date,
+  campaign.id,
+  campaign.name,
+  ad_group.id,
+  ad_group.name,
+  ad_group_criterion.criterion_id,
+  ad_group_criterion.keyword.text,
+  metrics.impressions,
+  metrics.clicks,
+  metrics.ctr,
+  metrics.cost_micros,
+  metrics.conversions,
+  metrics.conversions_value
+FROM keyword_view
+WHERE segments.date BETWEEN '{start_str}' AND '{end_str}'
+  AND ad_group_criterion.status = 'ENABLED'
+ORDER BY segments.date DESC
+"""
+rows = fetch_gaql(gaql_keyword, "Keyword Performance")
+df_keyword = rows_to_df(rows, lambda r: {
+    "date": r.segments.date,
+    "campaign_id": r.campaign.id,
+    "campaign_name": r.campaign.name,
+    "ad_group_id": r.ad_group.id,
+    "ad_group_name": r.ad_group.name,
+    "keyword_id": r.ad_group_criterion.criterion_id,
+    "keyword_text": r.ad_group_criterion.keyword.text,
+    "impressions": r.metrics.impressions,
+    "clicks": r.metrics.clicks,
+    "ctr": float(r.metrics.ctr or 0),
+    "cost": float(r.metrics.cost_micros or 0) / 1_000_000,
+    "conversions": float(r.metrics.conversions or 0),
+    "conversion_value": float(r.metrics.conversions_value or 0),
+})
+
+
+# =====================================================
+# 5️⃣ AUDIENCE PERFORMANCE
+# → For: which audiences drive conversions & revenue
+# =====================================================
+gaql_audience = f"""
+SELECT
+  segments.date,
+  campaign.id,
+  campaign.name,
+  ad_group.id,
+  ad_group.name,
+  ad_group_criterion.user_list.user_list,
+  user_list.id,
+  user_list.name,
+  user_list.membership_status,
+  user_list.size_for_display,
+  metrics.impressions,
+  metrics.clicks,
+  metrics.ctr,
+  metrics.cost_micros,
+  metrics.conversions,
+  metrics.conversions_value
+FROM ad_group_audience_view
+WHERE segments.date BETWEEN '{start_str}' AND '{end_str}'
+ORDER BY segments.date DESC
+"""
+rows = fetch_gaql(gaql_audience, "Audience Performance")
+df_audience = rows_to_df(rows, lambda r: {
+    "date": r.segments.date,
+    "campaign_id": r.campaign.id,
+    "campaign_name": r.campaign.name,
+    "ad_group_id": r.ad_group.id,
+    "ad_group_name": r.ad_group.name,
+    "audience_resource": getattr(r.ad_group_criterion.user_list, "user_list", None),
+    "user_list_id": getattr(r.user_list, "id", None),
+    "user_list_name": getattr(r.user_list, "name", None),
+    "user_list_membership_status": getattr(r.user_list, "membership_status", None),
+    "user_list_size_for_display": getattr(r.user_list, "size_for_display", None),
+    "impressions": r.metrics.impressions,
+    "clicks": r.metrics.clicks,
+    "ctr": float(r.metrics.ctr or 0),
+    "cost": float(r.metrics.cost_micros or 0) / 1_000_000,
+    "conversions": float(r.metrics.conversions or 0),
+    "conversion_value": float(r.metrics.conversions_value or 0),
+})
+
+
+# =====================================================
+# 6️⃣ CAMPAIGN SETTINGS & BUDGETS
+# → For: segmentation analysis, bidding strategy, pacing, budgets
+# =====================================================
+gaql_campaign_settings = f"""
+SELECT
+  campaign.id,
+  campaign.name,
+  campaign.status,
+  campaign.advertising_channel_type,
+  campaign.advertising_channel_sub_type,
+  campaign.bidding_strategy_type,
+  campaign_budget.amount_micros
+FROM campaign
+"""
+rows = fetch_gaql(gaql_campaign_settings, "Campaign Settings")
+df_campaign_settings = rows_to_df(rows, lambda r: {
+    "campaign_id": r.campaign.id,
+    "campaign_name": r.campaign.name,
+    "campaign_status": r.campaign.status.name,
+    "channel_type": r.campaign.advertising_channel_type.name,
+    "channel_sub_type": r.campaign.advertising_channel_sub_type.name,
+    "bidding_strategy_type": r.campaign.bidding_strategy_type.name,
+    "budget": float(r.campaign_budget.amount_micros or 0) / 1_000_000,
+})
+
+
+# =====================================================
+# 7️⃣ NETWORK / PLACEMENT PERFORMANCE
+# → For: Shopping vs Search vs YouTube vs Display vs Discover/Gmail (approx via network/channel)
+# =====================================================
+gaql_network = f"""
+SELECT
+  segments.date,
+  campaign.id,
+  campaign.name,
+  campaign.advertising_channel_type,
+  campaign.advertising_channel_sub_type,
+  segments.ad_network_type,
+  metrics.impressions,
+  metrics.clicks,
+  metrics.ctr,
+  metrics.cost_micros,
+  metrics.conversions,
+  metrics.conversions_value
+FROM campaign
+WHERE segments.date BETWEEN '{start_str}' AND '{end_str}'
+ORDER BY segments.date DESC
+"""
+rows = fetch_gaql(gaql_network, "Network / Placement Performance")
+df_network = rows_to_df(rows, lambda r: {
+    "date": r.segments.date,
+    "campaign_id": r.campaign.id,
+    "campaign_name": r.campaign.name,
+    "channel_type": r.campaign.advertising_channel_type.name,
+    "channel_sub_type": r.campaign.advertising_channel_sub_type.name,
+    "ad_network_type": r.segments.ad_network_type.name,
+    "impressions": r.metrics.impressions,
+    "clicks": r.metrics.clicks,
+    "ctr": float(r.metrics.ctr or 0),
+    "cost": float(r.metrics.cost_micros or 0) / 1_000_000,
+    "conversions": float(r.metrics.conversions or 0),
+    "conversion_value": float(r.metrics.conversions_value or 0),
+})
+
+
+# =====================================================
+# 8️⃣ SEARCH TERM PERFORMANCE
+# → For: wasted queries, negative keyword ideas, high-ROAS queries
+# =====================================================
+gaql_search_terms = f"""
+SELECT
+  segments.date,
+  campaign.id,
+  campaign.name,
+  ad_group.id,
+  ad_group.name,
+  search_term_view.search_term,
+  metrics.impressions,
+  metrics.clicks,
+  metrics.ctr,
+  metrics.cost_micros,
+  metrics.conversions,
+  metrics.conversions_value
+FROM search_term_view
+WHERE segments.date BETWEEN '{start_str}' AND '{end_str}'
+ORDER BY segments.date DESC
+"""
+rows = fetch_gaql(gaql_search_terms, "Search Term Performance")
+df_search_terms = rows_to_df(rows, lambda r: {
+    "date": r.segments.date,
+    "campaign_id": r.campaign.id,
+    "campaign_name": r.campaign.name,
+    "ad_group_id": r.ad_group.id,
+    "ad_group_name": r.ad_group.name,
+    "search_term": r.search_term_view.search_term,
+    "impressions": r.metrics.impressions,
+    "clicks": r.metrics.clicks,
+    "ctr": float(r.metrics.ctr or 0),
+    "cost": float(r.metrics.cost_micros or 0) / 1_000_000,
+    "conversions": float(r.metrics.conversions or 0),
+    "conversion_value": float(r.metrics.conversions_value or 0),
+})
+
+
+# =====================================================
+# 9️⃣ ASSET GROUP PERFORMANCE (PMax-focused)
+# → For: under/over-performing asset groups
+# =====================================================
+gaql_asset_group = f"""
+SELECT
+  segments.date,
+  campaign.id,
+  campaign.name,
+  asset_group.id,
+  asset_group.name,
+  metrics.impressions,
+  metrics.clicks,
+  metrics.ctr,
+  metrics.cost_micros,
+  metrics.conversions,
+  metrics.conversions_value
+FROM asset_group
+WHERE segments.date BETWEEN '{start_str}' AND '{end_str}'
+ORDER BY segments.date DESC
+"""
+rows = fetch_gaql(gaql_asset_group, "Asset Group Performance")
+df_asset_group = rows_to_df(rows, lambda r: {
+    "date": r.segments.date,
+    "campaign_id": r.campaign.id,
+    "campaign_name": r.campaign.name,
+    "asset_group_id": r.asset_group.id,
+    "asset_group_name": r.asset_group.name,
+    "impressions": r.metrics.impressions,
+    "clicks": r.metrics.clicks,
+    "ctr": float(r.metrics.ctr or 0),
+    "cost": float(r.metrics.cost_micros or 0) / 1_000_000,
+    "conversions": float(r.metrics.conversions or 0),
+    "conversion_value": float(r.metrics.conversions or 0),
+})
+
+
+# =====================================================
+# 🔟 AD CREATIVE PERFORMANCE (AD LEVEL)
+# → For: top/bottom creatives, hooks/CTAs, ad copy optimization
+# =====================================================
+gaql_ads = f"""
+SELECT
+  segments.date,
+  campaign.id,
+  campaign.name,
+  ad_group.id,
+  ad_group.name,
+  ad_group_ad.ad.id,
+  ad_group_ad.status,
+  ad_group_ad.ad.type,
+  ad_group_ad.ad.name,
+  metrics.impressions,
+  metrics.clicks,
+  metrics.ctr,
+  metrics.cost_micros,
+  metrics.conversions,
+  metrics.conversions_value
+FROM ad_group_ad
+WHERE segments.date BETWEEN '{start_str}' AND '{end_str}'
+ORDER BY segments.date DESC
+"""
+rows = fetch_gaql(gaql_ads, "Ad Creative Performance")
+df_ads = rows_to_df(rows, lambda r: {
+    "date": r.segments.date,
+    "campaign_id": r.campaign.id,
+    "campaign_name": r.campaign.name,
+    "ad_group_id": r.ad_group.id,
+    "ad_group_name": r.ad_group.name,
+    "ad_id": r.ad_group_ad.ad.id,
+    "ad_status": r.ad_group_ad.status.name,
+    "ad_type": r.ad_group_ad.ad.type_.name if hasattr(r.ad_group_ad.ad, "type_") else None,
+    "ad_name": getattr(r.ad_group_ad.ad, "name", None),
+    "impressions": r.metrics.impressions,
+    "clicks": r.metrics.clicks,
+    "ctr": float(r.metrics.ctr or 0),
+    "cost": float(r.metrics.cost_micros or 0) / 1_000_000,
+    "conversions": float(r.metrics.conversions or 0),
+    "conversion_value": float(r.metrics.conversions_value or 0),
+})
+
+
+# =====================================================
+# SAVE ALL FILES
+# =====================================================
+datasets = {
+    "CampaignPerformance": df_campaign,
+    "ProductPerformance": df_product,
+    "AuctionInsights": df_auction,
+    "KeywordPerformance": df_keyword,
+    "AudiencePerformance": df_audience,
+    "CampaignSettings": df_campaign_settings,
+    "NetworkPlacementPerformance": df_network,
+    "SearchTermPerformance": df_search_terms,
+    "AssetGroupPerformance": df_asset_group,
+    "AdCreativePerformance": df_ads,
+}
+
+for label, df in datasets.items():
+    csv_path = os.path.join(OUTPUT_DIR, f"GoogleAds_{ADS_ACCOUNT_ID}_{label}_Last{DAYS_BACK}Days.csv")
+    json_path = os.path.join(OUTPUT_DIR, f"GoogleAds_{ADS_ACCOUNT_ID}_{label}_Last{DAYS_BACK}Days.json")
+    df.to_csv(csv_path, index=False)
+    df.to_json(json_path, orient="records", indent=2)
+    print(f"💾 Saved {label}: {len(df)} rows → {csv_path}")
+
+print("\n✅ All datasets exported successfully.")

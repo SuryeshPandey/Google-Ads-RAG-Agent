@@ -1,0 +1,54 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* === Per4mance Guru Chat UI Enhancements === */
+/* Global typography for markdown-like spacing */
+.prose {
+    @apply text-gray-900 leading-relaxed;
+  }
+  
+  .prose p {
+    @apply mb-3;
+  }
+  
+  .prose h1,
+  .prose h2,
+  .prose h3 {
+    @apply font-semibold mt-4 mb-2;
+  }
+  
+  .prose table {
+    @apply my-4 w-full border-collapse;
+  }
+  
+  .prose th,
+  .prose td {
+    @apply border border-gray-300 px-3 py-2;
+  }
+  
+  .prose blockquote {
+    @apply border-l-4 border-blue-500 bg-blue-50/60 italic px-3 py-2 rounded-md my-3;
+  }
+  
+  .prose ul {
+    @apply list-disc list-inside space-y-1 mb-3;
+  }
+  
+  .prose ol {
+    @apply list-decimal list-inside space-y-1 mb-3;
+  }
+  
+  /* Scrollbar polish */
+  ::-webkit-scrollbar {
+    width: 8px;
+  }
+  
+  ::-webkit-scrollbar-thumb {
+    background: #bfbfbf;
+    border-radius: 4px;
+  }
+  
+  ::-webkit-scrollbar-thumb:hover {
+    background: #999;
+  }
