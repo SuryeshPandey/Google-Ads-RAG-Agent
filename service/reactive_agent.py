@@ -865,97 +865,132 @@ def _enrich_flags_with_temporal(query: str, plan: Dict[str, Any]) -> Dict[str, A
 
 def _run_planning_agent(query: str, client: str) -> Dict[str, Any]:
     """
-    LLM step that decides:
+    Planning step responsible for deciding:
     - analysis_type
-    - which tables to use
-    - which dims/metrics to pull per table
-    - what date_window spec to use
+    - which tables to query
+    - which dimensions / metrics to use
+    - date window specification
+    - analytical flags (WoW / MoM / diagnostics)
 
-    NOW WITH:
-    1) Hard-coded mapping for your 5 master prompts
-    2) Fallback to LLM planner
-    3) Fallback to _default_plan if LLM fails
-    4) Query-aware date overrides and WoW/MoM flags
+    Strategy:
+    1) Try deterministic heuristic plans (Prompt 1–5)
+    2) Fallback to Gemini planning LLM
+    3) Hard fallback to default plan on failure
+    4) Apply query-aware date overrides
+    5) Enrich flags with WoW / MoM intent
     """
-    # First: try to map to one of your fixed prompt templates
+
+    # --------------------------------------------------
+    # 1) Deterministic heuristic plans (Prompt 1–5)
+    # --------------------------------------------------
     manual_plan = _heuristic_plan_from_query(query)
     if manual_plan:
         plan = manual_plan
+
     else:
+        # --------------------------------------------------
+        # 2) LLM-based planner (Gemini)
+        # --------------------------------------------------
         schema = _build_planner_schema()
         schema_json = json.dumps(schema, ensure_ascii=False)
 
         prompt = (
             "You are a PLANNING AGENT for a Google Ads analytics system.\n\n"
-            "Your job:\n"
-            "- Read the USER QUERY and the TABLE SCHEMA below\n"
-            "- Decide WHAT kind of analysis is requested\n"
-            "- Decide WHICH tables to query\n"
-            "- Decide WHICH dimensions and metrics are needed from each table\n"
-            "- Decide WHAT date window to use\n"
-            "- Return a SINGLE JSON OBJECT ONLY (no prose, no explanation).\n\n"
-            "AVAILABLE ANALYSIS TYPES (analysis_type):\n"
-            "- \"weekly_ecommerce\"            (Prompt 1: Campaign, Product, Placements, Assets, Auction, Recommendations)\n"
-            "- \"shopping_auction_insights\"   (Prompt 2: Shopping auction share, IS loss, budget vs rank)\n"
-            "- \"keyword_optimization\"        (Prompt 3: Underperforming & high-potential keywords/search terms)\n"
-            "- \"segmentation\"                (Prompt 4: Account segmentation & restructuring)\n"
-            "- \"auction_insights\"            (Prompt 5: Auction insights for Search)\n"
-            "- \"generic\"\n\n"
+            "Your task:\n"
+            "- Read the USER QUERY and TABLE SCHEMA\n"
+            "- Decide the analysis_type\n"
+            "- Decide which tables to query\n"
+            "- Decide dimensions and metrics per table\n"
+            "- Decide the date window\n"
+            "- Return ONE valid JSON object ONLY\n\n"
+
+            "AVAILABLE analysis_type values:\n"
+            "- weekly_ecommerce\n"
+            "- shopping_auction_insights\n"
+            "- keyword_optimization\n"
+            "- segmentation\n"
+            "- auction_insights\n"
+            "- generic\n\n"
+
             "DATE WINDOW RULES:\n"
-            "- If the query mentions \"weekly\", \"last 7 days\", or \"this week\": use mode=\"relative\", days=7.\n"
-            "- If the query mentions \"month\", \"last 30 days\", or \"this month\": use mode=\"relative\", days=30 unless\n"
-            "  the user explicitly says \"last month\" or gives precise dates.\n"
-            "- If the query says \"last N days\": use mode=\"relative\", days=N.\n"
-            "- If the query says \"last N weeks\": use mode=\"relative\", days=7*N.\n"
-            "- If the query gives exact dates, use mode=\"explicit\" with start and end dates.\n"
-            "- If unclear, default to mode=\"relative\", days=7.\n\n"
-            "TABLE SCHEMA (logical table -> allowed dimensions & metrics):\n"
+            "- 'weekly', 'last 7 days', 'this week' → relative, days=7\n"
+            "- 'last N days' → relative, days=N\n"
+            "- 'last N weeks' → relative, days=7*N\n"
+            "- 'last month' → month_relative, which=last\n"
+            "- 'this month' → month_relative, which=current\n"
+            "- Explicit dates → explicit start/end\n"
+            "- Default → relative, days=7\n\n"
+
+            "TABLE SCHEMA:\n"
             f"{schema_json}\n\n"
-            "RESPONSE FORMAT (structure, not literal text):\n"
+
+            "RESPONSE FORMAT (JSON ONLY):\n"
             "{\n"
-            "  \"analysis_type\": \"weekly_ecommerce\" | \"shopping_auction_insights\" | \"keyword_optimization\" | \"segmentation\" | \"auction_insights\" | \"generic\",\n"
+            "  \"analysis_type\": \"weekly_ecommerce\" | \"shopping_auction_insights\" | "
+            "\"keyword_optimization\" | \"segmentation\" | \"auction_insights\" | \"generic\",\n"
             "  \"tables\": [\n"
-            "     {\"name\": \"campaign\", \"dimensions\": [...], \"metrics\": [...], \"limit\": 50},\n"
-            "     ...\n"
+            "     {\"name\": \"campaign\", \"dimensions\": [...], \"metrics\": [...], \"limit\": 50}\n"
             "  ],\n"
-            "  \"date_window\": {\"mode\": \"relative\", \"days\": 7} OR {\"mode\": \"explicit\", \"start\": \"YYYY-MM-DD\", \"end\": \"YYYY-MM-DD\"},\n"
-            "  \"flags\": {\"needs_top_bottom_products\": true/false, \"needs_wow_comparison\": true/false, \"wow_weeks_default\": 3, ...}\n"
+            "  \"date_window\": {\"mode\": \"relative\", \"days\": 7},\n"
+            "  \"flags\": {\"needs_wow_comparison\": true, \"wow_weeks_default\": 3}\n"
             "}\n\n"
+
             "RULES:\n"
-            "- Use ONLY dimension and metric names that appear in the schema above.\n"
-            "- For weekly e-commerce style queries, typically include: campaign, product, network, asset_group, creative, search_term, auction, settings.\n"
-            "- For keyword optimization, always include keyword + search_term + campaign.\n"
-            "- For auction insights, always include auction; optionally campaign.\n"
-            "- For segmentation, include product + asset_group + campaign + settings if relevant.\n"
-            "- ALWAYS output valid JSON ONLY. No comments, no markdown, no extra text.\n\n"
+            "- Use ONLY schema fields\n"
+            "- Do NOT add explanations\n"
+            "- Output VALID JSON ONLY\n\n"
+
             f"USER QUERY:\n{query}\n\n"
-            f"CLIENT: {client}\n"
+            f"CLIENT:\n{client}\n"
         )
 
         model = _init_model()
+
         try:
             resp = model.generate_content(
                 prompt,
                 generation_config={"response_mime_type": "application/json"},
                 request_options={"timeout": 120},
             )
+
+            # -------------------------------
+            # 🔌 Gemini COST LOGGING (PLANNING)
+            # -------------------------------
+
+
             text = (resp.text or "").strip()
             plan = json.loads(text)
+
             if not isinstance(plan, dict):
-                raise ValueError("Planner result is not a JSON object.")
-            log.info("Query plan from LLM: %s", plan)
+                raise ValueError("Planner response is not a JSON object")
+
+            log.info("🧠 Planner output: %s", plan)
+
         except Exception as e:
-            log.exception("Planning agent failed, using default plan: %s", e)
+            log.exception(
+                "❌ Planning agent failed, falling back to default plan: %s", e
+            )
             plan = _default_plan(query)
 
-    # Apply query-based date overrides (last N days/weeks, last month, etc.)
+    # --------------------------------------------------
+    # 3) Query-aware date overrides (last N days/weeks/month)
+    # --------------------------------------------------
     plan = _apply_query_date_overrides(query, plan)
 
-    # Enrich flags with WoW/MoM info
+    # --------------------------------------------------
+    # 4) Enrich flags with WoW / MoM intent
+    # --------------------------------------------------
     plan = _enrich_flags_with_temporal(query, plan)
 
-    return plan
+    # --------------------------------------------------
+    # 5) Final sanity guarantees
+    # --------------------------------------------------
+    plan.setdefault("analysis_type", "generic")
+    plan.setdefault("tables", [])
+    plan.setdefault("date_window", {"mode": "relative", "days": 7})
+    plan.setdefault("flags", {})
 
+    return plan
 
 # ============================================================
 # SQL AGGREGATION HELPERS
@@ -1653,9 +1688,17 @@ def run_reactive_analysis(
     - Optionally computes WoW / MoM
     - Builds FACTS_JSON (full + trimmed)
     - Calls final Gemini summary
+    - Logs Gemini cost (server-side, SAFE)
     - Returns structured result for UI or API
     """
     log.info("⚡ Reactive Ads Agent – start")
+    from service.usage_tracker import set_request_id
+    import uuid
+
+    request_id = uuid.uuid4().hex[:8]
+    set_request_id(request_id)
+
+    log.info("🆔 Request ID: %s", request_id)
 
     # --------------------------------------------------------
     # 1) Resolve client (SAFE, NON-BLOCKING)
@@ -1668,10 +1711,7 @@ def run_reactive_analysis(
             "error_type": "CLIENT_AMBIGUOUS",
             "message": "Client not detected in query. Please select one.",
             "clients": [
-                {
-                    "id": c.split("|")[0].strip(),
-                    "name": c,
-                }
+                {"id": c.split("|")[0].strip(), "name": c}
                 for c in e.clients
             ],
         }
@@ -1708,7 +1748,7 @@ def run_reactive_analysis(
     )
 
     # --------------------------------------------------------
-    # 4) Master summary (single source of truth)
+    # 4) Master summary
     # --------------------------------------------------------
     master_summary = _compute_master_summary(
         resolved_client, start_date, end_date
@@ -1751,13 +1791,13 @@ def run_reactive_analysis(
             sql_used[table_key] = {"error": str(e)}
 
     # --------------------------------------------------------
-    # 6) WoW & MoM aggregates (optional)
+    # 6) WoW & MoM aggregates
     # --------------------------------------------------------
     wow_data = _compute_wow_data(plan, resolved_client, end_date)
     mom_data = _compute_mom_data(plan, resolved_client, end_date)
 
     # --------------------------------------------------------
-    # 7) Build full FACTS JSON (debug / UI)
+    # 7) Build full FACTS JSON
     # --------------------------------------------------------
     window_payload = {
         "start": str(start_date),
@@ -1779,13 +1819,13 @@ def run_reactive_analysis(
     }
 
     # --------------------------------------------------------
-    # 8) Trim facts for LLM (token control)
+    # 8) Trim facts for LLM
     # --------------------------------------------------------
     facts_llm = _prepare_llm_facts(facts_full)
     facts_json_llm = safe_dumps(facts_llm)
 
     # --------------------------------------------------------
-    # 9) Final LLM summary
+    # 9) Final Gemini summary
     # --------------------------------------------------------
     final_prompt = _build_final_prompt(
         analysis_type=analysis_type,
@@ -1800,11 +1840,42 @@ def run_reactive_analysis(
         final_prompt,
         request_options={"timeout": 180},
     )
+
     markdown = (resp.text or "").strip()
 
     # --------------------------------------------------------
-    # 10) Final return (API / UI friendly)
+    # 10) SAFE Gemini cost logging (NO CRASH GUARANTEE)
     # --------------------------------------------------------
+    try:
+        from service.usage_tracker import log_gemini_usage
+
+        if hasattr(resp, "usage_metadata") and resp.usage_metadata:
+            usage = resp.usage_metadata
+            prompt_tokens = getattr(usage, "prompt_token_count", 0) or 0
+            output_tokens = getattr(usage, "candidates_token_count", 0) or 0
+
+            log_gemini_usage(
+                stage="final",
+                model=GEMINI_MODEL or "models/gemini-2.5-pro",
+                prompt_tokens=resp.usage_metadata.prompt_token_count or 0,
+                output_tokens=resp.usage_metadata.candidates_token_count or 0,
+                client=resolved_client,
+                query=query,
+                prompt_text=final_prompt,
+            )
+
+        else:
+            log.warning("⚠️ Gemini usage metadata missing (final step)")
+
+    except Exception as e:
+        log.exception("❌ Gemini cost logging failed (non-blocking)")
+
+    # --------------------------------------------------------
+    # 11) Final return
+    # --------------------------------------------------------
+    from service.usage_tracker import log_request_total
+    log_request_total()
+
     return {
         "ok": True,
         "mode": analysis_type,
@@ -1813,10 +1884,12 @@ def run_reactive_analysis(
         "plan": plan,
         "tables": tables_results,
         "sql": sql_used,
-        "facts_json_full": facts_full,   # for debug / Streamlit
-        "facts_json_llm": facts_llm,     # what LLM actually saw
+        "facts_json_full": facts_full,
+        "facts_json_llm": facts_llm,
         "markdown": markdown,
     }
+
+
 
 # ============================================================
 # CLI MODE
