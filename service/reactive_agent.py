@@ -16,9 +16,191 @@ from service.config import GEMINI_API_KEY, GEMINI_MODEL
 from service.db import fetchall, fetchone
 from scripts.json_utils import dumps as safe_dumps
 
+import re
+
+SMALL_TALK_PATTERNS = [
+    r"^(hi|hello|hey|hola|yo)\b",
+    r"\bhow are you\b",
+    r"\bwhat('?s| is) up\b",
+    r"\bwho are you\b",
+    r"\bhelp\b$",
+    r"^thanks?$",
+]
+
+def is_gibberish(text: str) -> bool:
+    """
+    Detect random / keyboard-smash strings
+    """
+    if len(text) < 4:
+        return True
+
+    # High consonant ratio → likely gibberish
+    letters = re.sub(r"[^a-zA-Z]", "", text)
+    if not letters:
+        return True
+
+    consonants = re.sub(r"[aeiouAEIOU]", "", letters)
+    return len(consonants) / max(len(letters), 1) > 0.75
+
+
+def is_small_talk(query: str) -> bool:
+    q = query.strip().lower()
+
+    # Pattern-based detection
+    for pattern in SMALL_TALK_PATTERNS:
+        if re.search(pattern, q):
+            return True
+
+    # Gibberish detection
+    if is_gibberish(q):
+        return True
+
+    # Too short and no intent keywords
+    if len(q.split()) <= 2:
+        return True
+
+    return False
+
+# ============================================================
+# Custom Exceptions
+# ============================================================
+def _build_dimension_index() -> Dict[str, List[str]]:
+    """
+    Build reverse index: dimension -> list of tables that support it
+    """
+    index: Dict[str, List[str]] = {}
+    for table_key, cfg in TABLES.items():
+        for dim in cfg.get("dimensions", []):
+            index.setdefault(dim, []).append(table_key)
+    return index
+def _extract_requested_dimensions(query: str) -> List[str]:
+    """
+    Extract analytical dimensions requested in a follow-up query.
+    """
+    ql = query.lower()
+    dims: List[str] = []
+
+    DIMENSION_SYNONYMS = {
+        "device": ["device", "device-wise", "device wise", "mobile", "desktop", "tablet"],
+        "campaign_name": ["campaign", "campaign-wise"],
+        "ad_group_name": ["ad group", "adgroup"],
+        "keyword_text": ["keyword", "keywords"],
+        "search_term": ["search term", "search query", "query"],
+        "asset_group_name": ["asset group"],
+        "ad_network_type": ["network", "placement"],
+        "channel_type": ["channel"],
+        "channel_sub_type": ["sub channel"],
+    }
+
+    for dim, triggers in DIMENSION_SYNONYMS.items():
+        for t in triggers:
+            if t in ql:
+                dims.append(dim)
+                break
+
+    return list(set(dims))
+def _dynamic_limit_for_followup(
+    table_cfg: Dict[str, Any],
+    dims: List[str],
+) -> int:
+    """
+    Decide a safe LIMIT based on dimensionality and table granularity.
+    LIMIT affects only presentation, not correctness.
+    """
+    base = 200
+
+    # More granular → fewer rows
+    if len(dims) >= 2:
+        base = 100
+
+    # High-cardinality dimensions
+    if "keyword_text" in dims or "search_term" in dims:
+        base = 50
+
+    if "device" in dims:
+        base = min(base, 50)
+
+    return base
+
+
+def _mutate_plan_for_followup(
+    query: str,
+    base_plan: Dict[str, Any],
+) -> Dict[str, Any]:
+    """
+    Dynamically mutate an existing plan based on follow-up query intent.
+    Schema-driven, dimension-aware, and safe.
+    """
+    plan = json.loads(json.dumps(base_plan))  # deep copy
+
+    requested_dims = _extract_requested_dimensions(query)
+    if not requested_dims:
+        return plan  # nothing to mutate
+
+    dim_index = _build_dimension_index()
+
+    # Find tables that support ALL requested dimensions
+    candidate_tables = None
+    for dim in requested_dims:
+        tables = set(dim_index.get(dim, []))
+        candidate_tables = tables if candidate_tables is None else candidate_tables & tables
+
+    if not candidate_tables:
+        log.warning("⚠️ No table supports dimensions: %s", requested_dims)
+        return plan
+
+    # Prefer tables already used in base plan
+    base_tables = {t["name"] for t in plan.get("tables", [])}
+    chosen_table = next((t for t in candidate_tables if t in base_tables), None)
+
+    # Priority fallback
+    if not chosen_table:
+        for preferred in ["campaign", "keyword", "search_term", "product", "network"]:
+            if preferred in candidate_tables:
+                chosen_table = preferred
+                break
+
+    if not chosen_table:
+        chosen_table = list(candidate_tables)[0]
+
+    cfg = TABLES[chosen_table]
+
+    new_table = {
+        "name": chosen_table,
+        "dimensions": list(dict.fromkeys(
+            ["campaign_name"] +
+            [d for d in requested_dims if d in cfg["dimensions"]]
+        )),
+        "metrics": cfg["metrics"],
+        "limit": _dynamic_limit_for_followup(cfg, requested_dims),
+    }
+
+    plan["tables"] = [new_table]
+    plan["analysis_type"] = (
+        f"{plan.get('analysis_type', 'analysis')}_by_" + "_".join(requested_dims)
+    )
+
+    log.info("🧩 Follow-up plan mutation applied: %s", new_table)
+    return plan
+
+
+class ClientAmbiguousError(Exception):
+    """
+    Raised when the client cannot be uniquely resolved
+    from the query or explicit input.
+    """
+    def __init__(self, clients):
+        self.clients = clients
+        super().__init__("Client is ambiguous")
+
 # ------------------------------------------------------------
 # Logging
 # ------------------------------------------------------------
+from service.session_memory import (
+    get_session_state,
+    update_session_state,
+    reset_session_state,
+)
 
 log = logging.getLogger(__name__)
 logging.basicConfig(
@@ -252,6 +434,31 @@ MAX_ROWS_FOR_LLM: Dict[str, int] = {
 def _init_model():
     genai.configure(api_key=GEMINI_API_KEY)
     return genai.GenerativeModel(GEMINI_MODEL or "models/gemini-2.5-pro")
+def run_gemini_chat(
+    query: str,
+    system_prompt: str,
+) -> str:
+    """
+    Lightweight Gemini chat for human / small-talk queries.
+    NO analytics, NO facts, NO planning.
+    """
+    model = _init_model()
+
+    prompt = (
+        f"{system_prompt}\n\n"
+        f"User:\n{query}\n\n"
+        "Assistant:"
+    )
+
+    try:
+        resp = model.generate_content(
+            prompt,
+            request_options={"timeout": 60},
+        )
+        return (resp.text or "").strip()
+    except Exception as e:
+        log.exception("❌ Gemini human chat failed")
+        return "Sorry, I ran into an issue responding to that."
 
 
 # ============================================================
@@ -1538,44 +1745,73 @@ def _build_final_prompt(
         "- Aggregated metrics from multiple Postgres tables (campaign, product, network, asset_group, creative, search_term, auction, settings, etc.)\n"
         "- OPTIONAL week-over-week (WoW) data in FACTS_JSON.wow (aggregated by week)\n"
         "- OPTIONAL month-over-month (MoM) data in FACTS_JSON.mom (aggregated by month)\n\n"
+
         "STRICT RULES:\n"
         "- Use ONLY the numbers that appear inside FACTS_JSON.\n"
-        "- Do NOT invent new metrics, dates, campaigns, or products.\n"
+        "- Do NOT invent new metrics, dates, campaigns, products, devices, or segments.\n"
         "- If a table is missing or row_count is 0, explicitly say that data is not available for that layer.\n"
         "- All currency is INR.\n"
-        "- If you compute any derived metrics (like ratios or % changes), base them only on the values inside FACTS_JSON.\n"
+        "- If you compute any derived metrics (ratios, ROAS, CPA, CVR, CTR, % changes), "
+        "base them ONLY on the aggregated values inside FACTS_JSON.\n\n"
+
+        "CRITICAL AGGREGATION RULES (DO NOT VIOLATE):\n"
+        "- ALL segment-level metrics (device, campaign, network, product, keyword, etc.) "
+        "MUST be interpreted using WEIGHTED AGGREGATES:\n"
+        "  * ROAS = total revenue ÷ total cost\n"
+        "  * CPA = total cost ÷ total conversions\n"
+        "  * CVR = total conversions ÷ total clicks\n"
+        "- NEVER describe performance using a single best row, best campaign, or best segment "
+        "unless explicitly stated as an example.\n"
+        "- NEVER imply that a segment is profitable if its WEIGHTED ROAS is low, "
+        "even if one row within that segment performed well.\n"
+        "- If a segment contains a mix of converting and non-converting rows, "
+        "explicitly explain that overall performance is diluted by zero-conversion spend.\n\n"
+
+        "TEMPORAL ANALYSIS RULES:\n"
         "- WoW analysis is ONLY allowed if FACTS_JSON.wow is present.\n"
         "- MoM analysis is ONLY allowed if FACTS_JSON.mom is present.\n"
-        "- For WoW: you may compute % change between weeks using the weekly aggregates in FACTS_JSON.wow.tables[...].rows.\n"
-        "- For MoM: you may compute % change between months using the monthly aggregates in FACTS_JSON.mom.tables[...].rows.\n"
+        "- For WoW: you may compute % change between weeks ONLY using FACTS_JSON.wow.tables[...].rows.\n"
+        "- For MoM: you may compute % change between months ONLY using FACTS_JSON.mom.tables[...].rows.\n"
+        "- If a time period has fewer days (partial week/month), explicitly mention this caveat.\n\n"
+
+        "AUCTION & SHARE METRICS RULES:\n"
         "- NEVER infer or guess impression share percentages from lost_is_budget or lost_is_rank.\n"
-        "- Report impression_share, lost_is_budget, lost_is_rank EXACTLY as given; do NOT multiply or transform them into percentages unless FACTS_JSON explicitly says so.\n"
-        "- If something is missing in FACTS_JSON, say \"Data not available\" instead of guessing.\n"
+        "- Report impression_share, lost_is_budget, lost_is_rank EXACTLY as provided.\n"
+        "- Do NOT normalize, multiply, or convert share metrics unless FACTS_JSON explicitly states units.\n\n"
+
+        "DATA COVERAGE & LIMITATION RULES:\n"
+        "- FACTS_JSON tables may be truncated (top-N rows only).\n"
+        "- NEVER assume missing rows imply zero performance.\n"
+        "- If analysis could be affected by row limits, clearly state this as a limitation.\n"
+        "- If a dimension (e.g., product, asset_group, search_term) is not present, "
+        "explicitly say that insights for that layer are unavailable.\n\n"
+
+        "- If something is missing or ambiguous in FACTS_JSON, say \"Data not available\" "
+        "or \"Cannot be determined from available data\" instead of guessing.\n"
     )
 
     if analysis_type == "weekly_ecommerce":
         task_instructions = (
             "TASK: Produce a WEEKLY E-COMMERCE ANALYSIS for the account over the given window.\n"
             "Follow the spirit of this brief:\n"
-            "- Campaign Overview (Prompt 1):\n"
-            "  * Summarize total impressions, clicks, spend, conversions, conversion_value, ROAS, CTR, CVR, CPA using FACTS_JSON.summary.\n"
+            "- Campaign Overview:\n"
+            "  * Summarize total impressions, clicks, spend, conversions, revenue, ROAS, CTR, CVR, CPA "
+            "using FACTS_JSON.summary.\n"
             "- Product-Level Performance:\n"
-            "  * Use the product table to show product-level impressions, clicks, spend, conversions, ROAS.\n"
-            "  * Identify best and worst products by ROAS and conversion volume.\n"
-            "  * If FACTS_JSON.wow is present for 'product', use it to discuss week-over-week changes and flag products with ±15% shifts.\n"
-            "  * If FACTS_JSON.wow is missing, explicitly say that WoW ±15% change cannot be computed.\n"
-            "- Placement / Network Analysis:\n"
-            "  * Use the network table to compare networks (SEARCH, YOUTUBE, DISPLAY, etc.).\n"
-            "  * If specific channels like Shopping/Discover/Gmail are missing, say so explicitly.\n"
-            "- Audience & Asset Insights:\n"
-            "  * Use asset_group and creative tables to highlight winners/losers. If audience segments are missing, say \"audience data not available\".\n"
+            "  * Use the product table if available.\n"
+            "  * Identify best and worst products using WEIGHTED ROAS and conversion volume.\n"
+            "  * If FACTS_JSON.wow is present for products, discuss ±15% WoW shifts.\n"
+            "- Network / Placement Analysis:\n"
+            "  * Compare networks using WEIGHTED metrics only.\n"
+            "- Asset & Creative Insights:\n"
+            "  * Highlight statistically meaningful winners and losers.\n"
             "- Spend & Budget Efficiency:\n"
-            "  * Use auction + settings + campaign tables to check budget caps, wasted spend, and pacing.\n"
+            "  * Use campaign + auction + settings to assess wasted spend and budget constraints.\n"
             "- Root Cause Diagnostics:\n"
-            "  * Use the above data to infer plausible causes (bad ROAS, low impression_share, high lost_is_rank, etc.).\n"
+            "  * Tie inefficiencies to bidding, targeting, device mix, or traffic quality.\n"
             "- Recommendations:\n"
-            "  * Provide 3–5 prioritized, practical actions (budget shifts, bids, product exclusions, etc.).\n"
-            "Output format MUST be:\n"
+            "  * Provide 3–5 prioritized, practical actions.\n"
+            "Output format:\n"
             "1. Executive Summary\n"
             "2. Campaign Overview\n"
             "3. Product-Level Performance\n"
@@ -1583,79 +1819,53 @@ def _build_final_prompt(
             "5. Asset & Creative Insights\n"
             "6. Auction & Budget Insights\n"
             "7. Actionable Recommendations\n"
-            "Use Markdown headings and tables. Limit tables to ~20 rows when possible.\n"
         )
 
     elif analysis_type == "shopping_auction_insights":
         task_instructions = (
-            "TASK: Maximize Shopping / PMax campaign performance via AUCTION INSIGHTS (Prompt 2).\n"
-            "Use FACTS_JSON.auction and FACTS_JSON.tables.campaign (and product if present) to:\n"
-            "1. Report impression_share, lost_is_budget, lost_is_rank by campaign.\n"
-            "2. Identify where impression share loss is most significant (e.g., >0.10).\n"
-            "3. Distinguish between losses due to budget vs rank.\n"
-            "4. If FACTS_JSON.wow is present for 'auction', use it to discuss 4-week trends in impression_share and lost_is_*.\n"
-            "   Otherwise, explicitly say you cannot calculate WoW changes.\n"
-            "5. Recommend a prioritized plan: where to increase budget, where to improve bids/quality, and any structural changes.\n"
-            "Output: Markdown report with tables (campaign-level auction metrics), a bullet summary of findings, and clear prioritized actions.\n"
+            "TASK: Maximize Shopping / PMax performance via AUCTION INSIGHTS.\n"
+            "Use auction + campaign data to:\n"
+            "- Report impression_share, lost_is_budget, lost_is_rank exactly as provided.\n"
+            "- Identify the primary cause of impression share loss (budget vs rank).\n"
+            "- If WoW data is present, describe competitive trends.\n"
+            "- Recommend budget, bid, or structural actions.\n"
         )
 
     elif analysis_type == "keyword_optimization":
         task_instructions = (
-            "TASK: Optimize underperforming and high-potential KEYWORDS & SEARCH TERMS (Prompt 3).\n"
-            "Use keyword + search_term tables (and campaign if needed) to:\n"
-            "- Highlight keywords or queries with high spend and low ROAS (waste).\n"
-            "- Highlight keywords or queries with strong ROAS and multiple conversions (growth opportunities).\n"
-            "- Highlight queries with spend and zero conversions (negative keyword candidates).\n"
-            "- If FACTS_JSON.wow is present for 'keyword' or 'search_term', use week-by-week CTR/CVR to detect >15% declines.\n"
-            "- If WoW data is missing, say that WoW trends cannot be computed and focus on the current window only.\n"
-            "Focus ONLY on actionable items: do not list stable/good items.\n"
-            "For each item, suggest concrete actions (bid up/down, add negatives, new match types, landing page fixes).\n"
-            "Output: concise Markdown with:\n"
-            "- Summary section\n"
-            "- Tables of actionable keywords/queries only\n"
-            "- Bullet-point recommendations\n"
+            "TASK: Optimize underperforming and high-potential KEYWORDS & SEARCH TERMS.\n"
+            "Use keyword + search_term tables to:\n"
+            "- Flag wasted spend (high cost, low WEIGHTED ROAS).\n"
+            "- Flag growth opportunities (high ROAS, sufficient conversions).\n"
+            "- Flag zero-conversion queries as negative keyword candidates.\n"
+            "- Use WoW data ONLY if present to identify >15% CTR or CVR declines.\n"
+            "Exclude stable or strong performers.\n"
+            "Provide concrete optimization actions for every flagged item.\n"
         )
 
     elif analysis_type == "segmentation":
         task_instructions = (
-            "TASK: Provide an ACCOUNT SEGMENTATION ANALYSIS & RESTRUCTURING PLAN (Prompt 4).\n"
-            "Use product, campaign, asset_group, and settings tables to:\n"
-            "- Identify overly broad product/campaign groupings (e.g., many products lumped together).\n"
-            "- Evaluate whether segmentation gives good control by product type, brand, margin, or performance.\n"
-            "- Suggest specific restructuring ideas: new campaigns, broken-out product groups, separate budgets, etc.\n"
-            "If some segmentation signals are missing (e.g., no explicit product group columns), reason from what is available (product_title, product_type, campaign_name, asset_group_name).\n"
-            "Output: Markdown with clear headings, bullet-point insights, and explicit restructuring steps.\n"
+            "TASK: Provide an ACCOUNT SEGMENTATION & RESTRUCTURING ANALYSIS.\n"
+            "Use campaign, product, asset_group, and settings data to:\n"
+            "- Identify overly broad structures.\n"
+            "- Recommend specific restructuring actions.\n"
         )
 
     elif analysis_type == "auction_insights":
         task_instructions = (
-            "TASK: Provide AUCTION INSIGHTS FOR SEARCH CAMPAIGNS (Prompt 5).\n"
-            "Use the auction and campaign tables to:\n"
-            "- Report impression_share, lost_is_budget, lost_is_rank at campaign level.\n"
-            "- If ad group level is not available in FACTS_JSON, say so explicitly.\n"
-            "- Identify where impression share is being lost to budget vs rank.\n"
-            "- If FACTS_JSON.wow for 'auction' is present, use it to discuss changes in competition over time.\n"
-            "- If you lack historical data, say you cannot compute changes over time, only a snapshot.\n"
-            "- Recommend budget and bid adjustments to recover impression share where it is most impactful.\n"
-            "Output: Markdown report with:\n"
-            "- Tables summarizing auction metrics\n"
-            "- A bullet summary of major findings\n"
-            "- A prioritized action list\n"
+            "TASK: Provide SEARCH AUCTION INSIGHTS.\n"
+            "Focus on impression share losses and recovery actions.\n"
         )
 
     else:
         task_instructions = (
-            "TASK: Provide a generic Google Ads performance analysis for the user query,\n"
-            "using only data in FACTS_JSON. Structure the report with:\n"
-            "- Executive summary (based on FACTS_JSON.summary)\n"
-            "- Relevant tables (campaign, product, network, etc.)\n"
-            "- Insights\n"
-            "- Recommendations\n"
+            "TASK: Provide a generic Google Ads performance analysis.\n"
+            "Use only available FACTS_JSON data.\n"
         )
 
     final_prompt = (
         f"{base_instructions}\n"
-        f"{task_instructions}\n"
+        f"{task_instructions}\n\n"
         "FACTS_JSON:\n"
         f"{facts_json}\n\n"
         "USER QUERY:\n"
@@ -1663,16 +1873,52 @@ def _build_final_prompt(
         f"ANALYSIS_TYPE: {analysis_type}\n"
         f"DATE_WINDOW: {window_str}\n"
         f"FLAGS: {flags_str}\n\n"
-        "Now produce a clean, structured Markdown report that follows the task instructions,\n"
-        "is grounded 100% in FACTS_JSON.summary, FACTS_JSON.tables, FACTS_JSON.wow, and FACTS_JSON.mom,\n"
-        "and uses human-friendly formatting."
+        "Now produce a clean, structured Markdown report that:\n"
+        "- Is 100% grounded in FACTS_JSON\n"
+        "- Uses WEIGHTED metrics for all interpretations\n"
+        "- Clearly states limitations where applicable\n"
+        "- Avoids overgeneralization or cherry-picking\n"
+        "- Provides actionable, defensible recommendations."
     )
+
     return final_prompt
+
 
 
 # ============================================================
 # MAIN ENTRYPOINT
 # ============================================================
+def _classify_query_intent(
+    query: str,
+    session_client: Optional[str],
+) -> str:
+    """
+    Decide whether the query is a FOLLOW_UP or a NEW_QUERY.
+
+    Rules:
+    1. If query explicitly mentions a DIFFERENT client → NEW_QUERY
+    2. If session_client exists and query mentions NO client → FOLLOW_UP
+    3. If session_client exists and query mentions SAME client → FOLLOW_UP
+    4. If no session_client exists → NEW_QUERY
+    """
+    clients = _get_all_clients()
+    explicit_client = _extract_explicit_client(query, clients)
+
+    # Explicit switch to a different client → hard reset
+    if session_client and explicit_client and explicit_client != session_client:
+        return "NEW_QUERY"
+
+    # Memory exists and no explicit client → follow-up
+    if session_client and not explicit_client:
+        return "FOLLOW_UP"
+
+    # Same client explicitly mentioned → follow-up
+    if session_client and explicit_client == session_client:
+        return "FOLLOW_UP"
+
+    # No memory → new query
+    return "NEW_QUERY"
+
 
 def run_reactive_analysis(
     query: str,
@@ -1699,11 +1945,70 @@ def run_reactive_analysis(
     set_request_id(request_id)
 
     log.info("🆔 Request ID: %s", request_id)
+    # =====================================================
+    # 💬 HUMAN / SMALL-TALK MODE (EARLY EXIT)
+    # =====================================================
+    # =====================================================
+    # 💬 HUMAN / SMALL-TALK MODE (EARLY EXIT)
+    # =====================================================
+    if is_small_talk(query):
+        log.info("💬 Human-friendly / non-analytical query detected")
+
+        chat_text = run_gemini_chat(
+            query=query,
+            system_prompt=(
+                "You are a friendly, helpful AI assistant. "
+                "Respond naturally and conversationally. "
+                "Do not assume the user is asking about analytics, data, or advertising."
+            ),
+        )
+
+        return {
+            "ok": True,
+            "mode": "human_chat",
+            "analysis_type": "human_chat",
+            "client": None,
+            "markdown": chat_text,
+        }
+
+
+
+# --------------------------------------------------------
+# SESSION MEMORY (FOLLOW-UP VS NEW QUERY)
+# --------------------------------------------------------
+    from service.session_memory import (
+        get_session_state,
+        update_session_state,
+        reset_session_state,
+    )
+    session_key = "local-dev-session"
+ # later replace with frontend session_id if needed
+    state = get_session_state(session_key)
+
+    intent = _classify_query_intent(query, state.client)
+
+    log.info("🧠 Query intent detected: %s", intent)
+
+    # If a new client is detected in the same session, RESET memory
+    # Reset memory ONLY if explicit different client is detected
+    clients = _get_all_clients()
+    explicit_client = _extract_explicit_client(query, clients)
+
+    if state.client and explicit_client and explicit_client != state.client:
+        log.info("🔄 Client switch detected (%s → %s). Resetting session memory.",
+                state.client, explicit_client)
+        reset_session_state(session_key)
+        state = get_session_state(session_key)
+
+
 
     # --------------------------------------------------------
     # 1) Resolve client (SAFE, NON-BLOCKING)
     # --------------------------------------------------------
     try:
+        if not client and state.client:
+            client = state.client
+
         resolved_client = resolve_client(query, client)
     except ClientAmbiguousError as e:
         return {
@@ -1727,7 +2032,17 @@ def run_reactive_analysis(
     # --------------------------------------------------------
     # 2) Planning step (LLM / heuristics)
     # --------------------------------------------------------
-    plan = _run_planning_agent(query, resolved_client)
+    #plan = _run_planning_agent(query, resolved_client)
+    # --------------------------------------------------------
+# 2) Planning step (LLM / heuristics OR session reuse)
+# --------------------------------------------------------
+    if intent == "FOLLOW_UP" and state.plan:
+        log.info("🔁 Follow-up detected: mutating previous plan")
+        plan = _mutate_plan_for_followup(query, state.plan)
+    else:
+        plan = _run_planning_agent(query, resolved_client)
+
+
 
     analysis_type = plan.get("analysis_type", "generic")
     date_window_spec = plan.get("date_window") or {"mode": "relative", "days": 7}
@@ -1822,6 +2137,16 @@ def run_reactive_analysis(
     # 8) Trim facts for LLM
     # --------------------------------------------------------
     facts_llm = _prepare_llm_facts(facts_full)
+    update_session_state(
+    session_key,
+    client=resolved_client,
+    analysis_type=analysis_type,
+    date_window=window_payload,
+    plan=plan,
+    last_query=query,
+    last_facts_llm=facts_llm,
+)
+
     facts_json_llm = safe_dumps(facts_llm)
 
     # --------------------------------------------------------

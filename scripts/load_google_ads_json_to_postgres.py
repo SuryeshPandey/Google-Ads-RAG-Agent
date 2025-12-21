@@ -1,6 +1,7 @@
 import os
 import json
-from typing import List, Dict, Any, Tuple
+from datetime import datetime, timedelta
+from typing import List, Dict, Any
 
 import psycopg2
 from psycopg2.extras import execute_values
@@ -14,21 +15,20 @@ ROOT_DIR = "/Users/suryeshpandey/Downloads/all_clients_data_google_analytics/cli
 DB_CONFIG = {
     "dbname": "google_ads_data",
     "user": "suryeshpandey",
-    "password": "",  # peer auth
+    "password": "",
     "host": "127.0.0.1",
     "port": 5432,
 }
 
-# =====================================================
-# FILE PREFIX → TABLE MAPPING
-# =====================================================
-# Now filenames may be:
-#  - CampaignPerformance_Last180Days.json
-#  - CampaignPerformance_Last7Days.json
-#  - CampaignPerformance_2025-12-01.json
-# So we match only by prefix, not full filename.
+# Rolling retention window
+RETENTION_DAYS = 180
+CUTOFF_DATE = (datetime.now() - timedelta(days=RETENTION_DAYS)).date().isoformat()
 
-FILE_SPECS: Dict[str, Dict[str, Any]] = {
+# =====================================================
+# FILE PREFIX → TABLE MAPPING (UNCHANGED)
+# =====================================================
+
+FILE_SPECS = {
     "CampaignPerformance": {
         "table": "google_ads_campaign_performance",
         "has_date": True,
@@ -151,102 +151,77 @@ FILE_SPECS: Dict[str, Dict[str, Any]] = {
 # HELPERS
 # =====================================================
 
-def load_json_file(path: str) -> List[Dict[str, Any]]:
+def load_json(path: str) -> List[Dict[str, Any]]:
     with open(path, "r") as f:
-        data = json.load(f)
-    return data if isinstance(data, list) else []
+        return json.load(f)
 
 
-def delete_existing_rows(cur, table: str, rows: List[Dict[str, Any]], has_date: bool):
-    if not rows:
-        return
-
-    ads_account_id = rows[0].get("ads_account_id")
-
-    if has_date:
-        dates = sorted({r.get("date") for r in rows if r.get("date")})
-        if not dates:
-            return
-
-        min_date, max_date = dates[0], dates[-1]
-
-        print(f"    → Delete {table} for account {ads_account_id}, {min_date} → {max_date}")
-
-        cur.execute(
-            f"DELETE FROM {table} WHERE ads_account_id = %s AND date BETWEEN %s AND %s",
-            (ads_account_id, min_date, max_date),
-        )
-
-    else:
-        print(f"    → Delete settings for account {ads_account_id}")
-        cur.execute(
-            f"DELETE FROM {table} WHERE ads_account_id = %s",
-            (ads_account_id,),
-        )
+def delete_old_data(cur, table: str, ads_account_id: str):
+    print(f"    → Deleting {table} rows older than {CUTOFF_DATE}")
+    cur.execute(
+        f"""
+        DELETE FROM {table}
+        WHERE ads_account_id = %s
+          AND date < %s
+        """,
+        (ads_account_id, CUTOFF_DATE),
+    )
 
 
 def insert_rows(cur, table: str, columns: List[str], rows: List[Dict[str, Any]]):
-    if not rows:
-        print("    → No rows to insert.")
-        return
-
     values = [tuple(r.get(col) for col in columns) for r in rows]
-
     sql = f"INSERT INTO {table} ({', '.join(columns)}) VALUES %s"
-    print(f"    → Insert {len(values)} rows → {table}")
-
     execute_values(cur, sql, values)
+    print(f"    → Inserted {len(values)} rows into {table}")
 
 
 # =====================================================
-# MAIN PROCESSING
+# MAIN
 # =====================================================
-
-def process_client_folder(cur, client_folder: str):
-    print(f"\n==============================")
-    print(f"📁 Client folder: {client_folder}")
-    print("==============================")
-
-    for filename in os.listdir(client_folder):
-        for prefix, spec in FILE_SPECS.items():
-            if filename.startswith(prefix):   # <── NEW dynamic matching
-                file_path = os.path.join(client_folder, filename)
-                print(f"\n  📄 Found file: {filename}")
-
-                rows = load_json_file(file_path)
-                if not rows:
-                    print("    → Empty JSON. Skip.")
-                    continue
-
-                delete_existing_rows(cur, spec["table"], rows, spec["has_date"])
-                insert_rows(cur, spec["table"], spec["columns"], rows)
-
-
 
 def main():
-    print("🔐 Connecting to PostgreSQL…")
+    print(f"🧹 Rolling retention: keeping last {RETENTION_DAYS} days")
+    print(f"📅 Cutoff date: {CUTOFF_DATE}")
+
     conn = psycopg2.connect(**DB_CONFIG)
     cur = conn.cursor()
 
     try:
-        for entry in sorted(os.listdir(ROOT_DIR)):
-            client_dir = os.path.join(ROOT_DIR, entry)
+        for client in sorted(os.listdir(ROOT_DIR)):
+            client_dir = os.path.join(ROOT_DIR, client)
             if not os.path.isdir(client_dir):
                 continue
 
-            process_client_folder(cur, client_dir)
+            print(f"\n📁 Client: {client}")
+
+            for filename in os.listdir(client_dir):
+                for prefix, spec in FILE_SPECS.items():
+                    if not filename.startswith(prefix):
+                        continue
+
+                    path = os.path.join(client_dir, filename)
+                    rows = load_json(path)
+                    if not rows:
+                        continue
+
+                    ads_account_id = rows[0]["ads_account_id"]
+
+                    if spec["has_date"]:
+                        delete_old_data(cur, spec["table"], ads_account_id)
+
+                    insert_rows(cur, spec["table"], spec["columns"], rows)
+
             conn.commit()
-            print(f"\n✅ Commit complete for: {entry}")
+            print(f"✅ Commit done for {client}")
 
     except Exception as e:
-        print("\n❌ ERROR — Rolling back!")
-        print(e)
         conn.rollback()
+        raise e
 
     finally:
         cur.close()
         conn.close()
-        print("\n🎉 Done. Database updated successfully.")
+        print("\n🎉 Google Ads rolling 6-month load completed successfully.")
 
 
 if __name__ == "__main__":

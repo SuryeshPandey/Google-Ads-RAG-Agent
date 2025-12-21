@@ -16,7 +16,7 @@ CURRENCY_OVERRIDES_JSON_PATH = os.path.join(BASE_DIR, "client_currency_overrides
 
 ADS_CONFIG_FILE = "/Users/suryeshpandey/Downloads/secret/config/google-ads.yaml"
 OUTPUT_ROOT = "/Users/suryeshpandey/Downloads/all_clients_data_google_analytics/clients/google_ads_data"
-DAYS_BACK = 180  # last ~2 months
+DAYS_BACK = 180  # last ~6 months
 
 # =====================================================
 # LOAD CONFIG FILES
