@@ -2,53 +2,191 @@
 @tailwind components;
 @tailwind utilities;
 
-/* === Per4mance Guru Chat UI Enhancements === */
-/* Global typography for markdown-like spacing */
+/* === Per4mance Guru - ChatGPT-like Dark Theme === */
+
+/* Base styles */
+* {
+  box-sizing: border-box;
+}
+
+body {
+  @apply bg-[#343541] text-gray-100;
+  font-family: 'Söhne', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+}
+
+/* Scrollbar Styling */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #565869;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #6e6e80;
+}
+
+/* Firefox scrollbar */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #565869 transparent;
+}
+
+/* Prose styles for markdown content */
 .prose {
-    @apply text-gray-900 leading-relaxed;
+  @apply text-gray-200 leading-relaxed;
+}
+
+.prose p {
+  @apply mb-3;
+}
+
+.prose h1,
+.prose h2,
+.prose h3 {
+  @apply font-semibold mt-4 mb-2 text-white;
+}
+
+.prose table {
+  @apply my-4 w-full border-collapse;
+}
+
+.prose th,
+.prose td {
+  @apply border border-[#565869] px-4 py-2;
+}
+
+.prose blockquote {
+  @apply border-l-4 border-[#10a37f] bg-[#10a37f]/10 px-4 py-2 rounded-r-lg my-3;
+}
+
+.prose ul {
+  @apply list-disc list-inside space-y-1 mb-3;
+}
+
+.prose ol {
+  @apply list-decimal list-inside space-y-1 mb-3;
+}
+
+.prose a {
+  @apply text-[#10a37f] hover:underline;
+}
+
+.prose code {
+  @apply bg-[#565869] px-1.5 py-0.5 rounded text-sm;
+}
+
+/* Typing cursor animation */
+.typing-cursor::after {
+  content: '▋';
+  animation: blink 1s step-end infinite;
+  @apply text-gray-400 ml-0.5;
+}
+
+@keyframes blink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0; }
+}
+
+/* Animations */
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
   }
-  
-  .prose p {
-    @apply mb-3;
+  to {
+    opacity: 1;
+    transform: translateY(0);
   }
-  
-  .prose h1,
-  .prose h2,
-  .prose h3 {
-    @apply font-semibold mt-4 mb-2;
+}
+
+@keyframes scaleIn {
+  from {
+    opacity: 0;
+    transform: scale(0.95);
   }
-  
-  .prose table {
-    @apply my-4 w-full border-collapse;
+  to {
+    opacity: 1;
+    transform: scale(1);
   }
-  
-  .prose th,
-  .prose td {
-    @apply border border-gray-300 px-3 py-2;
+}
+
+.animate-fadeIn {
+  animation: fadeIn 0.15s ease-out;
+}
+
+.animate-scaleIn {
+  animation: scaleIn 0.2s ease-out;
+}
+
+/* Input focus states */
+textarea:focus,
+input:focus {
+  @apply outline-none;
+}
+
+/* Button transitions */
+button {
+  @apply transition-all duration-150;
+}
+
+/* Custom selection */
+::selection {
+  @apply bg-[#10a37f]/30;
+}
+
+/* Sidebar scrollbar styling */
+.scrollbar-thin::-webkit-scrollbar {
+  width: 6px;
+}
+
+.scrollbar-thin::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.scrollbar-thin::-webkit-scrollbar-thumb {
+  @apply bg-[#565869] rounded-full;
+}
+
+.scrollbar-thin::-webkit-scrollbar-thumb:hover {
+  @apply bg-[#6e6e80];
+}
+
+/* Hide scrollbar but keep functionality */
+.scrollbar-hidden {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.scrollbar-hidden::-webkit-scrollbar {
+  display: none;
+}
+
+/* Gradient text */
+.gradient-text {
+  @apply bg-gradient-to-r from-indigo-400 to-purple-400 bg-clip-text text-transparent;
+}
+
+/* Glass effect */
+.glass {
+  @apply bg-white/5 backdrop-blur-lg border border-white/10;
+}
+
+/* Responsive utilities */
+@media (max-width: 640px) {
+  .mobile-hidden {
+    display: none;
   }
-  
-  .prose blockquote {
-    @apply border-l-4 border-blue-500 bg-blue-50/60 italic px-3 py-2 rounded-md my-3;
-  }
-  
-  .prose ul {
-    @apply list-disc list-inside space-y-1 mb-3;
-  }
-  
-  .prose ol {
-    @apply list-decimal list-inside space-y-1 mb-3;
-  }
-  
-  /* Scrollbar polish */
-  ::-webkit-scrollbar {
-    width: 8px;
-  }
-  
-  ::-webkit-scrollbar-thumb {
-    background: #bfbfbf;
-    border-radius: 4px;
-  }
-  
-  ::-webkit-scrollbar-thumb:hover {
-    background: #999;
-  }
+}
+
+/* Focus ring for accessibility */
+.focus-ring:focus-visible {
+  @apply ring-2 ring-[#10a37f] ring-offset-2 ring-offset-[#343541];
+}

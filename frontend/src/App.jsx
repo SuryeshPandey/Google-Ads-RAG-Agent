@@ -1,18 +1,34 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Send, Loader2 } from "lucide-react";
 import { motion } from "framer-motion";
 import ChatMessage from "./components/ChatMessage";
 import Sidebar from "./components/Sidebar";
 import Typewriter from "./components/Typewriter";
+import SettingsDropdown from "./components/SettingsDropdown";
+import ProfileDropdown from "./components/ProfileDropdown";
+import ClientModal from "./components/ClientModal";
+import { MenuIcon, SendIcon, LogoIcon, SunIcon, MoonIcon, SidebarOpenIcon } from "./components/Icons";
 import { analyze, ping } from "./lib/api";
 import { loadSessions, saveSessions, newSessionName, uid } from "./lib/sessionStore";
+
+// Loading spinner component
+const Loader = ({ className = "w-5 h-5" }) => (
+  <svg className={`animate-spin ${className}`} viewBox="0 0 24 24" fill="none">
+    <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+    <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
+  </svg>
+);
 
 export default function App() {
   const [state, setState] = useState(loadSessions);
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(false);
   const [streaming, setStreaming] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [darkMode, setDarkMode] = useState(true);
+  const [clientModal, setClientModal] = useState({ isOpen: false, mode: null });
   const chatContainerRef = useRef(null);
+  const textareaRef = useRef(null);
 
   // Ensure at least one session
   useEffect(() => {
@@ -66,6 +82,27 @@ export default function App() {
       return { activeId: first, sessions: ns };
     });
   };
+
+  const renameSession = (id, newName) => {
+    setState((s) => {
+      const session = s.sessions[id];
+      if (!session) return s;
+      return {
+        ...s,
+        sessions: {
+          ...s.sessions,
+          [id]: { ...session, name: newName },
+        },
+      };
+    });
+  };
+
+  const toggleSidebar = () => setSidebarOpen((prev) => !prev);
+  const toggleSidebarCollapse = () => setSidebarCollapsed((prev) => !prev);
+  const toggleDarkMode = () => setDarkMode((prev) => !prev);
+
+  const openClientModal = (mode) => setClientModal({ isOpen: true, mode });
+  const closeClientModal = () => setClientModal({ isOpen: false, mode: null });
 
   const pushMsg = (role, content, payload = null) => {
     setState((s) => {
@@ -134,7 +171,9 @@ export default function App() {
   };
 
   return (
-    <div className="h-screen w-screen bg-gray-50 text-gray-900 flex overflow-hidden">
+    <div className={`h-screen w-screen flex overflow-hidden transition-colors duration-300 ${
+      darkMode ? 'bg-[#343541] text-gray-100' : 'bg-gray-50 text-gray-900'
+    }`}>
       {/* Sidebar */}
       <Sidebar
         sessions={state.sessions}
@@ -142,81 +181,198 @@ export default function App() {
         onNew={newSession}
         onSelect={selectSession}
         onDelete={deleteSession}
+        onRename={renameSession}
+        isOpen={sidebarOpen}
+        isCollapsed={sidebarCollapsed}
+        onToggle={toggleSidebar}
+        onCollapse={toggleSidebarCollapse}
+        darkMode={darkMode}
       />
 
       {/* Chat Section */}
-      <div className="flex-1 flex flex-col">
-        {/* Header */}
-        <header className="bg-white border-b border-gray-200 p-4 sticky top-0 z-20">
-          <div className="max-w-5xl mx-auto flex items-center justify-between">
-            <div className="font-semibold text-lg">Per4mance Guru — Ads RAG Analyst</div>
-            <div className="text-xs text-gray-500">{active.name}</div>
+      <div className="flex-1 flex flex-col min-w-0">
+        {/* Header - Full Width */}
+        <header className={`border-b px-4 py-3 sticky top-0 z-20 transition-colors duration-300 ${
+          darkMode 
+            ? 'bg-[#343541] border-[#565869]/30' 
+            : 'bg-white border-gray-200'
+        }`}>
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-3">
+              {/* Sidebar toggle button */}
+              {(!sidebarOpen || sidebarCollapsed) && (
+                <button
+                  onClick={sidebarCollapsed ? toggleSidebarCollapse : toggleSidebar}
+                  className={`p-2 rounded-lg transition-colors ${
+                    darkMode 
+                      ? 'hover:bg-[#40414f] text-gray-400 hover:text-white' 
+                      : 'hover:bg-gray-100 text-gray-600 hover:text-gray-900'
+                  }`}
+                  title="Open sidebar"
+                >
+                  <SidebarOpenIcon className="w-5 h-5" />
+                </button>
+              )}
+              <div className="flex items-center gap-2">
+                <LogoIcon className="w-7 h-7" />
+                <span className={`font-semibold ${darkMode ? 'text-white' : 'text-gray-900'}`}>
+                  Per4mance Guru
+                </span>
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              {/* Dark/Light Mode Toggle */}
+              <button
+                onClick={toggleDarkMode}
+                className={`p-2 rounded-lg transition-colors ${
+                  darkMode 
+                    ? 'hover:bg-[#40414f] text-gray-400 hover:text-white' 
+                    : 'hover:bg-gray-100 text-gray-600 hover:text-gray-900'
+                }`}
+                title={darkMode ? "Switch to light mode" : "Switch to dark mode"}
+              >
+                {darkMode ? <SunIcon className="w-5 h-5" /> : <MoonIcon className="w-5 h-5" />}
+              </button>
+              <SettingsDropdown onOpenClientModal={openClientModal} darkMode={darkMode} />
+              <ProfileDropdown darkMode={darkMode} />
+            </div>
           </div>
         </header>
 
         {/* Chat Messages */}
         <main
           ref={chatContainerRef}
-          className="flex-1 overflow-y-auto px-4 sm:px-6 py-6 scroll-smooth bg-gray-50"
+          className={`flex-1 overflow-y-auto scroll-smooth transition-colors duration-300 ${
+            darkMode ? '' : 'bg-gray-50'
+          }`}
         >
-          <div className="max-w-4xl mx-auto space-y-6">
-            {active.messages.map((m, i) => (
-              <motion.div
-                key={i}
-                initial={{ opacity: 0, y: 8 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{ duration: 0.2 }}
-                className={`flex ${
-                  m.role === "user" ? "justify-end" : "justify-start"
-                }`}
-              >
-                {streaming && i === active.messages.length - 1 && m.role === "assistant" ? (
-                  <div className="max-w-3xl px-5 py-4 rounded-2xl shadow-sm bg-white border border-gray-200 text-gray-800">
-                    <Typewriter text={m.content} speed={120} />
-                  </div>
-                ) : (
-                  <ChatMessage role={m.role} content={m.content} payload={m.payload} />
-                )}
-              </motion.div>
-            ))}
-
-            {(loading || streaming) && (
-              <div className="flex justify-center text-gray-400">
-                <Loader2 className="animate-spin w-5 h-5" />
+          {active.messages.length === 0 ? (
+            /* Empty State - Welcome Screen */
+            <div className="h-full flex flex-col items-center justify-center px-4">
+              <div className="max-w-2xl text-center">
+                <div className="mb-6">
+                  <LogoIcon className="w-16 h-16 mx-auto" />
+                </div>
+                <h1 className={`text-3xl font-semibold mb-2 ${darkMode ? 'text-white' : 'text-gray-900'}`}>
+                  How can I help you today?
+                </h1>
+                <p className={`text-lg mb-8 ${darkMode ? 'text-gray-400' : 'text-gray-600'}`}>
+                  Ask me anything about your ad performance data
+                </p>
+                <div className="grid sm:grid-cols-2 gap-3 text-left">
+                  {[
+                    "Compare last week vs this week across devices",
+                    "Show me top performing campaigns",
+                    "Analyze conversion trends by region",
+                    "What's my ROAS for the past month?",
+                  ].map((suggestion, i) => (
+                    <button
+                      key={i}
+                      onClick={() => setQuery(suggestion)}
+                      className={`p-4 rounded-xl text-left text-sm transition-colors border ${
+                        darkMode 
+                          ? 'bg-[#40414f] hover:bg-[#4a4b57] text-gray-200 border-[#565869]/30' 
+                          : 'bg-white hover:bg-gray-50 text-gray-700 border-gray-200 shadow-sm'
+                      }`}
+                    >
+                      {suggestion}
+                    </button>
+                  ))}
+                </div>
               </div>
-            )}
-          </div>
+            </div>
+          ) : (
+            /* Messages */
+            <div className="max-w-3xl mx-auto px-4 py-6">
+              {active.messages.map((m, i) => (
+                <motion.div
+                  key={i}
+                  initial={{ opacity: 0, y: 10 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.2 }}
+                >
+                  {streaming && i === active.messages.length - 1 && m.role === "assistant" ? (
+                    <ChatMessage role={m.role} content={m.content} payload={m.payload} isStreaming darkMode={darkMode} />
+                  ) : (
+                    <ChatMessage role={m.role} content={m.content} payload={m.payload} darkMode={darkMode} />
+                  )}
+                </motion.div>
+              ))}
+
+              {loading && (
+                <div className="flex items-center gap-3 py-4">
+                  <div className="w-8 h-8 bg-[#10a37f] rounded-full flex items-center justify-center">
+                    <Loader className="w-4 h-4 text-white" />
+                  </div>
+                  <span className={`text-sm ${darkMode ? 'text-gray-400' : 'text-gray-600'}`}>Thinking...</span>
+                </div>
+              )}
+            </div>
+          )}
         </main>
 
         {/* Message Input */}
-        <footer className="bg-white border-t border-gray-200 p-4 sticky bottom-0">
-          <div className="max-w-4xl mx-auto flex gap-3">
-            <textarea
-              className="flex-1 border rounded-xl p-3 text-sm resize-none focus:ring-2 focus:ring-blue-500 focus:outline-none shadow-sm"
-              rows={1}
-              placeholder="Ask me something like 'Compare last week vs this week across devices...'"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={handleKey}
-            />
-            <button
-              onClick={send}
-              disabled={loading}
-              className={`rounded-xl px-4 py-2 flex items-center justify-center transition-colors duration-150 ${
-                loading
-                  ? "bg-blue-400 cursor-not-allowed"
-                  : "bg-blue-600 hover:bg-blue-700"
-              } text-white shadow-sm`}
-            >
-              {loading ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <Send className="w-4 h-4" />
-              )}
-            </button>
+        <footer className={`border-t p-4 transition-colors duration-300 ${
+          darkMode 
+            ? 'border-[#565869]/30 bg-[#343541]' 
+            : 'border-gray-200 bg-white'
+        }`}>
+          <div className="max-w-3xl mx-auto">
+            <div className={`relative flex items-end rounded-xl border transition-colors ${
+              darkMode 
+                ? 'bg-[#40414f] border-[#565869]/50 focus-within:border-[#8e8ea0]' 
+                : 'bg-white border-gray-300 focus-within:border-indigo-500 shadow-sm'
+            }`}>
+              <textarea
+                ref={textareaRef}
+                className={`flex-1 bg-transparent rounded-xl py-3.5 px-4 text-sm resize-none focus:outline-none max-h-48 min-h-[52px] ${
+                  darkMode 
+                    ? 'text-white placeholder-gray-500' 
+                    : 'text-gray-900 placeholder-gray-400'
+                }`}
+                rows={1}
+                placeholder="Message Per4mance Guru..."
+                value={query}
+                onChange={(e) => {
+                  setQuery(e.target.value);
+                  // Auto-resize textarea
+                  e.target.style.height = 'auto';
+                  e.target.style.height = Math.min(e.target.scrollHeight, 192) + 'px';
+                }}
+                onKeyDown={handleKey}
+              />
+              <button
+                onClick={send}
+                disabled={loading || !query.trim()}
+                className={`m-2 p-2 rounded-lg transition-all duration-150 ${
+                  loading || !query.trim()
+                    ? darkMode 
+                      ? "bg-gray-600 text-gray-400 cursor-not-allowed"
+                      : "bg-gray-200 text-gray-400 cursor-not-allowed"
+                    : "bg-[#10a37f] hover:bg-[#0d8c6d] text-white"
+                }`}
+              >
+                {loading ? (
+                  <Loader className="w-4 h-4" />
+                ) : (
+                  <SendIcon className="w-4 h-4" />
+                )}
+              </button>
+            </div>
+            <p className={`text-xs text-center mt-2 ${darkMode ? 'text-gray-500' : 'text-gray-400'}`}>
+              Per4mance Guru can make mistakes. Consider checking important information.
+            </p>
           </div>
         </footer>
       </div>
+
+      {/* Client Modal */}
+      <ClientModal
+        isOpen={clientModal.isOpen}
+        onClose={closeClientModal}
+        mode={clientModal.mode}
+        darkMode={darkMode}
+      />
     </div>
   );
 }
