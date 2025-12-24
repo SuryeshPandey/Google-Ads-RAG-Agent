@@ -541,14 +541,26 @@ def _get_client_max_date(client: str) -> date:
 def _extract_days_from_query(q: str) -> Optional[int]:
     """
     Detect patterns like:
-    - last 60 days
+    - last 30 days
     - past 45 days
-    - previous 30 days
+    - previous 60 days
+    - for 30 days
+    - 30 day analysis
     """
-    m = re.search(r"(last|past|previous)\s+(\d+)\s+days?", q.lower())
+    ql = q.lower()
+
+    # strict forms
+    m = re.search(r"(last|past|previous)\s+(\d+)\s+days?", ql)
     if m:
         return int(m.group(2))
+
+    # loose follow-up form: "for 30 days", "30 days"
+    m = re.search(r"\b(\d+)\s+days?\b", ql)
+    if m:
+        return int(m.group(1))
+
     return None
+
 
 
 def _extract_weeks_from_query(q: str) -> Optional[int]:
@@ -1893,31 +1905,22 @@ def _classify_query_intent(
     session_client: Optional[str],
 ) -> str:
     """
-    Decide whether the query is a FOLLOW_UP or a NEW_QUERY.
+    SINGLE-SOURCE intent classification.
 
-    Rules:
-    1. If query explicitly mentions a DIFFERENT client → NEW_QUERY
-    2. If session_client exists and query mentions NO client → FOLLOW_UP
-    3. If session_client exists and query mentions SAME client → FOLLOW_UP
-    4. If no session_client exists → NEW_QUERY
+    Rule:
+    - If the query explicitly mentions ANY client name → NEW_QUERY
+    - If the query does NOT mention a client → FOLLOW_UP
+
+    Session state is NOT used to decide intent.
     """
     clients = _get_all_clients()
     explicit_client = _extract_explicit_client(query, clients)
 
-    # Explicit switch to a different client → hard reset
-    if session_client and explicit_client and explicit_client != session_client:
+    if explicit_client:
         return "NEW_QUERY"
 
-    # Memory exists and no explicit client → follow-up
-    if session_client and not explicit_client:
-        return "FOLLOW_UP"
+    return "FOLLOW_UP"
 
-    # Same client explicitly mentioned → follow-up
-    if session_client and explicit_client == session_client:
-        return "FOLLOW_UP"
-
-    # No memory → new query
-    return "NEW_QUERY"
 
 
 def run_reactive_analysis(
@@ -2038,9 +2041,19 @@ def run_reactive_analysis(
 # --------------------------------------------------------
     if intent == "FOLLOW_UP" and state.plan:
         log.info("🔁 Follow-up detected: mutating previous plan")
+
+        # 1️⃣ Start from previous plan
         plan = _mutate_plan_for_followup(query, state.plan)
+
+        # 2️⃣ IMPORTANT: allow date overrides in follow-ups
+        plan = _apply_query_date_overrides(query, plan)
+
+        # 3️⃣ IMPORTANT: allow WoW / MoM flags in follow-ups
+        plan = _enrich_flags_with_temporal(query, plan)
+
     else:
         plan = _run_planning_agent(query, resolved_client)
+
 
 
 
