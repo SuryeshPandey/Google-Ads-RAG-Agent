@@ -2,9 +2,9 @@
 Daily Google Ads ETL Runner
 ---------------------------
 • Runs daily via cron (10:00 AM local time)
-• Fetches ONLY the next missing FULL day (gap-aware)
-• Loads into Postgres (existing schema, untouched)
-• Enforces 180-day retention via loader
+• Fetches ONLY yesterday’s FULL day
+• Loads into Postgres (append-only)
+• Enforces rolling 180-day retention (INSIDE loader)
 • Deletes JSONs ONLY after successful load
 """
 
@@ -20,7 +20,7 @@ import psycopg2
 print(f"\n🚀 Cron run started at {datetime.now().isoformat()}", flush=True)
 
 # =====================================================
-# DATABASE CONFIG (READ-ONLY CHECK)
+# DATABASE CONFIG
 # =====================================================
 
 DB_CONFIG = {
@@ -39,7 +39,7 @@ BASE_DIR = "/Users/suryeshpandey/Per4mence_guru/Ad-Manager/google_ads_api_projec
 sys.path.append(BASE_DIR)
 
 # =====================================================
-# IMPORT EXISTING LOGIC (NO DUPLICATION)
+# IMPORT PROVEN PIPELINE COMPONENTS
 # =====================================================
 
 from extract_gap_2025_12_06_to_21 import (
@@ -47,47 +47,68 @@ from extract_gap_2025_12_06_to_21 import (
     OUTPUT_ROOT,
 )
 
+# ✅ IMPORTANT: use GENERIC rolling loader (NOT gap loader)
 from load_google_ads_json_to_postgres import main as load_to_postgres
 
 # =====================================================
-# DATE GUARD LOGIC (THE IMPORTANT PART)
+# DATE HELPERS
 # =====================================================
 
 def get_latest_loaded_date():
+    """
+    Returns the latest date present in DB.
+    Uses campaign table as the canonical reference.
+    """
     conn = psycopg2.connect(**DB_CONFIG)
     cur = conn.cursor()
+
     cur.execute("SELECT MAX(date) FROM google_ads_campaign_performance")
     latest = cur.fetchone()[0]
+
     cur.close()
     conn.close()
+
     return latest
 
 
-def get_next_date_to_process():
+def get_yesterday_to_process():
+    """
+    Determines whether a FULL new day is available.
+    Returns YYYY-MM-DD string or None.
+    """
     latest_loaded = get_latest_loaded_date()
     today = date.today()
 
     if latest_loaded is None:
-        raise RuntimeError("❌ No data in DB. Initial backfill required.")
+        raise RuntimeError(
+            "❌ No data in DB. Initial backfill must be completed first."
+        )
 
-    next_date = latest_loaded + timedelta(days=1)
+    expected_next = latest_loaded + timedelta(days=1)
 
-    if next_date >= today:
+    if expected_next >= today:
         print(
-            f"⏭️ No new FULL day available. "
+            f"⏭️ No new full day available. "
             f"Latest loaded = {latest_loaded}, today = {today}",
-            flush=True
+            flush=True,
         )
         return None
 
-    return next_date.strftime("%Y-%m-%d")
+    return expected_next.strftime("%Y-%m-%d")
 
 # =====================================================
 # JSON CLEANUP (POST-LOAD ONLY)
 # =====================================================
 
 def cleanup_jsons_for_date(date_str: str):
-    print(f"\n🧹 Cleaning up JSONs for date = {date_str}", flush=True)
+    """
+    Deletes JSONs corresponding to the processed date.
+    Runs ONLY after successful load.
+    """
+    print(
+        f"\n🧹 Cleaning up JSONs for processed date = {date_str}",
+        flush=True,
+    )
 
     for client in os.listdir(OUTPUT_ROOT):
         client_dir = os.path.join(OUTPUT_ROOT, client)
@@ -101,7 +122,10 @@ def cleanup_jsons_for_date(date_str: str):
                     os.remove(path)
                     print(f"🗑️ Deleted {path}", flush=True)
                 except Exception as e:
-                    print(f"⚠️ Could not delete {path}: {e}", flush=True)
+                    print(
+                        f"⚠️ Could not delete {path}: {e}",
+                        flush=True,
+                    )
 
 # =====================================================
 # MAIN PIPELINE
@@ -112,7 +136,7 @@ def main():
     print("🚀 DAILY GOOGLE ADS ETL RUNNER")
     print("==============================", flush=True)
 
-    date_str = get_next_date_to_process()
+    date_str = get_yesterday_to_process()
 
     if not date_str:
         print("✅ Exiting safely. Nothing to process.", flush=True)
@@ -135,23 +159,28 @@ def main():
         return
 
     # -------------------------------------------------
-    # STEP 2: LOAD
+    # STEP 2: LOAD (WITH ROLLING RETENTION)
     # -------------------------------------------------
     print("\n🗄️ STEP 2: Loading into Postgres", flush=True)
 
     try:
         load_to_postgres()
     except Exception as e:
-        print(f"❌ Load failed. JSONs preserved. Error: {e}", flush=True)
+        print(
+            f"❌ Load failed. JSONs preserved. Error: {e}",
+            flush=True,
+        )
         return
 
     # -------------------------------------------------
-    # STEP 3: CLEANUP
+    # STEP 3: CLEANUP JSON FILES
     # -------------------------------------------------
-    print("\n🧹 STEP 3: Cleaning JSON files", flush=True)
     cleanup_jsons_for_date(date_str)
 
-    print("\n🎉 DAILY GOOGLE ADS PIPELINE COMPLETED SUCCESSFULLY", flush=True)
+    print(
+        "\n🎉 DAILY GOOGLE ADS PIPELINE COMPLETED SUCCESSFULLY",
+        flush=True,
+    )
 
 # =====================================================
 # ENTRYPOINT

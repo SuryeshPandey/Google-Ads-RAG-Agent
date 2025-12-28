@@ -31,8 +31,8 @@ os.makedirs(OUTPUT_ROOT, exist_ok=True)
 # =====================================================
 # GAP DATE RANGE (ONE TIME)
 # =====================================================
-START_DATE = date(2025, 12, 6)
-END_DATE   = date(2025, 12, 21)
+START_DATE = date(2025, 12, 22)
+END_DATE   = date(2025, 12, 27)
 
 start_str = START_DATE.strftime("%Y-%m-%d")
 end_str   = END_DATE.strftime("%Y-%m-%d")
@@ -531,6 +531,22 @@ def fetch_for_client(client_name: str, ads_account_id: str):
 # =====================================================
 # DAILY / GENERIC WRAPPER (SAFE ADDITION)
 # =====================================================
+def extract_for_single_client(
+    client_name: str,
+    ads_account_id: str,
+    start_date_str: str,
+    end_date_str: str,
+):
+    """
+    Extract data for ONE client for an explicit date range.
+    (No global date leakage.)
+    """
+    global start_str, end_str
+
+    start_str = start_date_str
+    end_str = end_date_str
+
+    fetch_for_client(client_name, ads_account_id)
 
 def extract_for_date_range(start_date_str: str, end_date_str: str):
     """

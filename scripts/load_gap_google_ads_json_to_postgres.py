@@ -20,7 +20,7 @@ DB_CONFIG = {
 }
 
 # GAP FILE IDENTIFIER (STRICT)
-GAP_SUFFIX = "_2025-12-06_to_2025-12-21.json"
+GAP_SUFFIX = "_2025-12-22_to_2025-12-27.json"
 
 # =====================================================
 # FILE PREFIX → TABLE MAPPING
