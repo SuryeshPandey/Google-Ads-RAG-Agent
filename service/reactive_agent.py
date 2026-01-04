@@ -1926,6 +1926,7 @@ def _classify_query_intent(
 def run_reactive_analysis(
     query: str,
     client: Optional[str] = None,
+    user: Optional[dict] = None,
 ) -> Dict[str, Any]:
     """
     Main router (API-safe):
@@ -1984,9 +1985,18 @@ def run_reactive_analysis(
         update_session_state,
         reset_session_state,
     )
-    session_key = "local-dev-session"
+    # --------------------------------------------------------
+    # SESSION KEY (USER-SAFE)
+    # --------------------------------------------------------
+    if user and user.get("user_id"):
+        session_key = f"user:{user['user_id']}"
+    else:
+        session_key = "anonymous"
+
  # later replace with frontend session_id if needed
     state = get_session_state(session_key)
+    log.info("🔐 SESSION KEY: %s", session_key)
+
 
     intent = _classify_query_intent(query, state.client)
 

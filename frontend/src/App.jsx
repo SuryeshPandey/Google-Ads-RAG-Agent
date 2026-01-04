@@ -9,6 +9,9 @@ import ClientModal from "./components/ClientModal";
 import { MenuIcon, SendIcon, LogoIcon, SunIcon, MoonIcon, SidebarOpenIcon } from "./components/Icons";
 import { analyze, ping } from "./lib/api";
 import { loadSessions, saveSessions, newSessionName, uid } from "./lib/sessionStore";
+import { useAuth } from "./auth/AuthContext";
+import { fetchChatHistory } from "./lib/api";
+
 
 // Loading spinner component
 const Loader = ({ className = "w-5 h-5" }) => (
@@ -19,7 +22,15 @@ const Loader = ({ className = "w-5 h-5" }) => (
 );
 
 export default function App() {
-  const [state, setState] = useState(loadSessions);
+  const { user, logout, isAuthenticated } = useAuth();
+
+  
+  
+  const [state, setState] = useState({
+    activeId: null,
+    sessions: {},
+  });
+  
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(false);
   const [streaming, setStreaming] = useState(false);
@@ -29,20 +40,67 @@ export default function App() {
   const [clientModal, setClientModal] = useState({ isOpen: false, mode: null });
   const chatContainerRef = useRef(null);
   const textareaRef = useRef(null);
+  
 
-  // Ensure at least one session
+
   useEffect(() => {
-    if (!state.activeId) {
-      const id = uid();
-      setState({
-        activeId: id,
-        sessions: { [id]: { name: newSessionName(), messages: [] } },
-      });
+    if (state.activeId) {
+      localStorage.setItem("active_session", state.activeId);
     }
-  }, []);
+  }, [state.activeId]);
+
+  useEffect(() => {
+    if (!user) return;
+  
+    const token = localStorage.getItem("auth_token");
+    if (!token) {
+      console.warn("⏳ Waiting for auth token");
+      return;
+    }
+  
+    fetchChatHistory()
+      .then((data) => {
+        if (!data || !data.sessions || Object.keys(data.sessions).length === 0) {
+          console.warn("⚠️ No history returned");
+          return;
+        }
+  
+        const latest =
+          data.latest_session_id && data.sessions[data.latest_session_id]
+            ? data.latest_session_id
+            : Object.keys(data.sessions)[0];
+  
+        setState({
+          activeId: latest,
+          sessions: data.sessions,
+        });
+  
+        localStorage.setItem("active_session", latest);
+      })
+      .catch((err) => {
+        console.error("❌ History restore failed:", err);
+      });
+  }, [user]);
+  
+    
+  
+  useEffect(() => {
+    if (!isAuthenticated) {
+      const saved = loadSessions();
+      if (saved?.activeId) {
+        setState(saved);
+      }
+    }
+  }, [isAuthenticated]);
+  
 
   // Persist to localStorage
-  useEffect(() => saveSessions(state), [state]);
+  useEffect(() => {
+    if (!isAuthenticated) {
+      saveSessions(state);
+    }
+  }, [state, isAuthenticated]);
+  
 
   const active = useMemo(
     () => state.sessions[state.activeId] || { name: "", messages: [] },
@@ -66,13 +124,33 @@ export default function App() {
 
   const newSession = () => {
     const id = uid();
+  
+    // ✅ STORE SESSION ID FOR BACKEND
+    localStorage.setItem("active_session", id);
+  
     setState((s) => ({
       activeId: id,
       sessions: { ...s.sessions, [id]: { name: newSessionName(), messages: [] } },
     }));
   };
+  
+  useEffect(() => {
+    const reset = () => {
+      setState({ activeId: null, sessions: {} });
+    };
+  
+    window.addEventListener("pg-logout", reset);
+    return () => window.removeEventListener("pg-logout", reset);
+  }, []);
+  
 
-  const selectSession = (id) => setState((s) => ({ ...s, activeId: id }));
+  const selectSession = (id) => {
+    // ✅ STORE SESSION ID FOR BACKEND
+    localStorage.setItem("active_session", id);
+  
+    setState((s) => ({ ...s, activeId: id }));
+  };
+  
 
   const deleteSession = (id) => {
     setState((s) => {
@@ -106,27 +184,56 @@ export default function App() {
 
   const pushMsg = (role, content, payload = null) => {
     setState((s) => {
-      const cur = s.sessions[s.activeId];
-      const nm = {
+      let activeId = s.activeId;
+      let sessions = { ...s.sessions };
+  
+      // 🛡️ SAFETY: ensure an active session exists
+      if (!activeId || !sessions[activeId]) {
+        activeId = uid();
+        sessions[activeId] = {
+          name: newSessionName(),
+          messages: [],
+        };
+        localStorage.setItem("active_session", activeId);
+      }
+  
+      const cur = sessions[activeId];
+  
+      sessions[activeId] = {
         ...cur,
         messages: [...cur.messages, { role, content, payload }],
       };
-      return { ...s, sessions: { ...s.sessions, [s.activeId]: nm } };
+  
+      return {
+        activeId,
+        sessions,
+      };
     });
   };
+  
 
   const updateLastAssistant = (content) => {
     setState((s) => {
       const cur = s.sessions[s.activeId];
+      if (!cur || !cur.messages.length) return s;
+  
       const msgs = [...cur.messages];
       const idx = msgs.length - 1;
-      if (idx >= 0 && msgs[idx].role === "assistant") {
+  
+      if (msgs[idx].role === "assistant") {
         msgs[idx] = { ...msgs[idx], content };
       }
-      const nm = { ...cur, messages: msgs };
-      return { ...s, sessions: { ...s.sessions, [s.activeId]: nm } };
+  
+      return {
+        ...s,
+        sessions: {
+          ...s.sessions,
+          [s.activeId]: { ...cur, messages: msgs },
+        },
+      };
     });
   };
+  
 
   const send = async () => {
     const q = query.trim();
@@ -234,7 +341,12 @@ export default function App() {
                 {darkMode ? <SunIcon className="w-5 h-5" /> : <MoonIcon className="w-5 h-5" />}
               </button>
               <SettingsDropdown onOpenClientModal={openClientModal} darkMode={darkMode} />
-              <ProfileDropdown darkMode={darkMode} />
+              <ProfileDropdown
+                user={user}
+                onLogout={logout}
+                darkMode={darkMode}
+              />
+
             </div>
           </div>
         </header>
