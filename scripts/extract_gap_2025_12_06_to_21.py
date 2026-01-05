@@ -31,8 +31,8 @@ os.makedirs(OUTPUT_ROOT, exist_ok=True)
 # =====================================================
 # GAP DATE RANGE (ONE TIME)
 # =====================================================
-START_DATE = date(2025, 12, 22)
-END_DATE   = date(2025, 12, 27)
+START_DATE = date(2025, 12, 28)
+END_DATE   = date(2026, 1, 4)
 
 start_str = START_DATE.strftime("%Y-%m-%d")
 end_str   = END_DATE.strftime("%Y-%m-%d")

@@ -15,32 +15,59 @@ GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID")
 if not GOOGLE_CLIENT_ID:
     raise RuntimeError("GOOGLE_CLIENT_ID environment variable is required")
 
+print("✅ BACKEND GOOGLE_CLIENT_ID =", GOOGLE_CLIENT_ID)
+
 
 def verify_google_token(
     creds: HTTPAuthorizationCredentials = Depends(security),
 ):
     """
-    Verifies Google ID token from Authorization: Bearer <token>
-    Returns a stable user identity dict.
+    Verifies Google ID token from:
+    Authorization: Bearer <token>
+
+    Returns:
+        dict(user_id, email, name) OR None (if unauthenticated)
     """
+
+    # --------------------------------------------------
+    # No credentials → anonymous (allowed)
+    # --------------------------------------------------
     if not creds:
-        return None  # allow anonymous for now (VERY IMPORTANT)
+        return None
 
     token = creds.credentials
+
     try:
+        # --------------------------------------------------
+        # Verify token with Google
+        # --------------------------------------------------
         info = id_token.verify_oauth2_token(
             token,
             requests.Request(),
             GOOGLE_CLIENT_ID,
         )
-    except Exception:
-        raise HTTPException(status_code=401, detail="Invalid Google token")
 
-    return {
-        "user_id": info["sub"],       # stable, unique
-        "email": info.get("email"),
-        "name": info.get("name"),
-    }
+        # --------------------------------------------------
+        # Success
+        # --------------------------------------------------
+        return {
+            "user_id": info["sub"],      # stable Google user ID
+            "email": info.get("email"),
+            "name": info.get("name"),
+        }
+
+    except Exception as e:
+        # --------------------------------------------------
+        # CRITICAL: log REAL reason
+        # --------------------------------------------------
+        print("❌ GOOGLE TOKEN VERIFICATION FAILED")
+        print("❌ ERROR TYPE:", type(e))
+        print("❌ ERROR:", repr(e))
+
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid Google token",
+        )
 
 
 @router.get("/me")
