@@ -2248,16 +2248,4 @@ def run_reactive_analysis(
 # CLI MODE
 # ============================================================
 
-if __name__ == "__main__":
-    print("🚀 Reactive Ads Agent (terminal mode). Type 'exit' to quit.\n")
-    while True:
-        q = input("🔹 Enter your question: ").strip()
-        if not q:
-            continue
-        if q.lower() in ("exit", "quit"):
-            break
 
-        result = run_reactive_analysis(q)
-        print("\n🧠 GEMINI ANALYSIS:\n")
-        print(result.get("markdown", "(no markdown returned)"))
-        print("\n" + "=" * 90 + "\n")
