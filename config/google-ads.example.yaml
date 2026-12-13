@@ -1,0 +1,8 @@
+# Google Ads API credentials — copy to google-ads.yaml and fill in.
+# Docs: https://developers.google.com/google-ads/api/docs/client-libs/python/configuration
+developer_token: YOUR_DEVELOPER_TOKEN
+client_id: YOUR_OAUTH_CLIENT_ID.apps.googleusercontent.com
+client_secret: YOUR_OAUTH_CLIENT_SECRET
+refresh_token: YOUR_REFRESH_TOKEN
+login_customer_id: YOUR_MANAGER_ACCOUNT_ID   # MCC id, digits only (no dashes)
+use_proto_plus: true
